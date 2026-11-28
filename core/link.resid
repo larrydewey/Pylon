@@ -53,6 +53,7 @@ import "word.resid";
 
 Int window_bytes() { return 262144; }
 Int chunk_bytes() { return 1100; }
+pub Int max_streams() { return 256; }
 Int rto_ns() { return 300000000; }
 pub Int key_life_ns() { return 180000000000; }
 
@@ -462,17 +463,23 @@ Link read_local(Link l, Int i, Int now) {
 // Go-back-N: after rto without progress, everything unacknowledged again.
 @requires(network, declassify)
 pub Link retransmit(Link l, Int i, Int now) {
+    if (i == 0 && l.streams.len() > 0) { return resend(flush_all(l, 0), 0, now); }
+    return resend(l, i, now);
+}
+
+@requires(network, declassify)
+Link resend(Link l, Int i, Int now) {
     if (i >= l.streams.len()) { return l; }
     St s = l.streams[i];
     Bool waiting = ua_len(s) > 0 || (s.fin_at >= 0 && s.acked <= s.fin_at) || s.opening.len() > 0;
-    if (!waiting || now - s.progress < rto_ns()) { return retransmit(l, i + 1, now); }
+    if (!waiting || now - s.progress < rto_ns()) { return resend(l, i + 1, now); }
     St s2 = st_progress(s, now);
     Link l0 = if (s.opening.len() > 0) { send_frame(l, s.opening, now) } else { l };
     // Go back: next rewinds to what this burst covers, and each ACK then
     // sends on from there (on_stream), rather than one burst per rto.
     Link l1 = pump(with_streams(l0, put(l0.streams, i, s2)), i, 0, 64, now);
     Link l2 = if (s.fin_at >= 0 && ua_len(s) == 0) { send_frame(l1, f_fin(s.id, s.fin_at, s.code), now) } else { l1 };
-    return retransmit(l2, i + 1, now);
+    return resend(l2, i + 1, now);
 }
 
 // ============================================================================
@@ -495,11 +502,17 @@ pub Link on_frame(Link l, List(Int) f, Int now) {
         Bool mine = if (t == 1) { l.server } else { !l.server };
         if (!mine) { return l; }
         if (i >= 0) { return send_frame(l, f_ack(sid, l.streams[i].recv), now); }
+        // A peer opens at most max_streams() at once: each holds a socket
+        // and up to a window of bytes the socket has not taken.
+        if (l.streams.len() + l.ev.connects.len() >= max_streams()) { return send_frame(l, f_rst(sid), now); }
         if (t == 1) { return on_open(l, sid, f, now); }
         return if (f.len() == 7 && sid % 2 == 0) { ev_add(l, 6, [sid, f[5] * 256 + f[6]]) } else { l };
     }
     if (t == 13) { return if (l.server && f.len() == 5) { ev_add(l, 7, [sid]) } else { l }; }
     if (t == 14) { return if (!l.server && f.len() == 6) { ev_add(l, 8, [sid, f[5]]) } else { l }; }
+    // SHELL, ATTACH and FILE open streams too: the same bound.
+    Bool full = l.streams.len() + l.ev.connects.len() >= max_streams();
+    if ((t == 16 || t == 7 || t == 10) && i < 0 && full) { return send_frame(l, f_rst(sid), now); }
     if (t == 16) {
         if (!l.server || sid % 2 != 1 || f.len() < 8 || f.len() > 4096 + 7) { return l; }
         if (i >= 0) { return send_frame(l, f_ack(sid, l.streams[i].recv), now); }
@@ -546,13 +559,17 @@ Link on_stream(Link l, Int t, Int sid, Int i, St s, List(Int) f, Int now) {
     Int off = be64(f, 5);
     if (t == 2) {
         List(Int) b = f[13..f.len()];
-        // An external stream's inbox is bounded by the window: past it,
-        // nothing is taken (and not acknowledged) until the program drains it.
-        Bool fits = !s.ext || s.inbox.len() + b.len() <= window_bytes();
+        // The inbox is bounded by the window: past it, nothing is taken
+        // (and not acknowledged) until it drains. An external stream's
+        // program drains it; a socket's inbox is what the socket has not
+        // taken yet, written without waiting (flush_out). A blocking send
+        // stalled every stream and client of the daemon while one socket
+        // was full, and its failure was acknowledged as delivered.
+        Bool fits = s.inbox.len() + b.len() <= window_bytes();
         Bool next = off == s.recv && !s.fin_in && fits;
-        _ = if (next && !s.ext) { resid_tcp_send_bin(s.fd, b) } else { true };
         Int recv = if (next) { s.recv + b.len() } else { s.recv };
-        St s2 = st_recv(s, recv, if (next && s.ext) { s.inbox.concat(b) } else { s.inbox });
+        St s1 = st_recv(s, recv, if (next) { s.inbox.concat(b) } else { s.inbox });
+        St s2 = if (s.ext) { s1 } else { flush_out(s1) };
         return send_frame(with_streams(l, put(l.streams, i, s2)), f_ack(sid, recv), now);
     }
     if (t == 3) {
@@ -572,14 +589,47 @@ Link on_stream(Link l, Int t, Int sid, Int i, St s, List(Int) f, Int now) {
     if (t == 4) {
         Bool here = off == s.recv;
         Int code = if (f.len() == 14) { f[13] } else { -1 };
-        _ = if (here && !s.fin_in && !s.ext) { resid_tcp_shutdown(s.fd) } else { true };
+        // A socket's end is shut once what it still has to take is written.
+        _ = if (here && !s.fin_in && !s.ext && s.inbox.len() == 0) { resid_tcp_shutdown(s.fd) } else { true };
         Bool first = here && !s.fin_in;
         St s2 = st_fin_in(s, s.fin_in || here, code);
-        Link l1 = if (here || s.fin_in) { send_frame(with_streams(l, put(l.streams, i, s2)), f_ack(sid, off + 1), now) } else { l };
+        // The FIN sits at recv (one was taken only there): acknowledged
+        // past it, never at an offset the peer chose (off + 1 overflowed).
+        Link l1 = if (here || s.fin_in) { send_frame(with_streams(l, put(l.streams, i, s2)), f_ack(sid, s.recv + 1), now) } else { l };
         Link l2 = if (first && s.ext && !l.server) { ev_add(l1, 2, [sid, code]) } else { l1 };
         return finish(l2, i);
     }
     return l;
+}
+
+// A socket stream's inbox: as much as the socket takes now, without
+// waiting; the rest stays for the next turn of the loop. The socket's end
+// is shut when the peer's FIN came and all is written. A socket that
+// fails loses what it had not taken (the stream ends when it is read).
+@requires(network)
+St flush_out(St s) {
+    if (s.ext || s.fd < 0 || s.inbox.len() == 0) { return s; }
+    Int n = resid_tcp_send_some(s.fd, s.inbox);
+    List(Int) none = [];
+    List(Int) rest = if (n < 0 || n >= s.inbox.len()) { none } else { if (n == 0) { s.inbox } else { s.inbox[n..s.inbox.len()] } };
+    _ = if (rest.len() == 0 && s.fin_in && n >= 0) { resid_tcp_shutdown(s.fd) } else { true };
+    return st_recv(s, s.recv, rest);
+}
+
+// Every socket stream's inbox flushed (a stream that then ends is closed).
+@requires(network)
+pub Link flush_all(Link l, Int i) {
+    if (i >= l.streams.len()) { return l; }
+    St s = l.streams[i];
+    if (s.ext || s.inbox.len() == 0) { return flush_all(l, i + 1); }
+    Link l2 = finish(with_streams(l, put(l.streams, i, flush_out(s))), i);
+    return flush_all(l2, if (l2.streams.len() < l.streams.len()) { i } else { i + 1 });
+}
+
+// How many bytes a stream holds that its socket has not taken.
+pub Int unwritten(Link l, Int sid) {
+    Int i = find(l.streams, sid, 0);
+    return if (i < 0) { 0 } else { l.streams[i].inbox.len() };
 }
 
 // A stream both of whose sides have ended (our FIN acknowledged: fin_at
@@ -679,9 +729,12 @@ pub Link link_input(Link l, List(Int) d, Int now) {
     if (!o.ok) { return l; }
     Seen sn = window_take(l.win, o.ctr);
     if (!sn.fresh) { return l; }
-    // Roaming: pylond follows the client to the address it now sends from.
-    List(Int) addr = if (l.server) { dg_addr(d) } else { l.addr };
-    Int port = if (l.server) { dg_port(d) } else { l.port };
+    // Roaming: pylond follows the client to the address it now sends from,
+    // on its newest packet only. A late or reordered one (or a copy raced
+    // ahead from another address) is taken, but does not move the link.
+    Bool roam = l.server && o.ctr > l.win.top;
+    List(Int) addr = if (roam) { dg_addr(d) } else { l.addr };
+    Int port = if (roam) { dg_port(d) } else { l.port };
     Link l2 = Link {.server = l.server, .udp = l.udp, .addr = addr, .port = port, .k = l.k, .tx_ctr = l.tx_ctr, .win = sn.w,
         .streams = l.streams, .next_sid = l.next_sid, .last_rx = now, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed};
     return on_frame(l2, o.payload, now);

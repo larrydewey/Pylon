@@ -60,6 +60,9 @@ test "handshake: mirrored keys, data both ways, tamper and replay refused" {
     expect(hex_encode(o1.payload)).toEqual(hex_encode(bytes_of("to the server")));
     List(Int) down = data_seal(a.keys, 0, bytes_of("to the client"));
     expect(hex_encode(data_open(kc, down).payload)).toEqual(hex_encode(bytes_of("to the client")));
+    // Counter 7 with bit 63 set seals under the same nonce as 7: refused.
+    List(Int) hi = data_seal(kc, 7, bytes_of("to the server"));
+    expect(data_open(a.keys, hi[0..15].concat([128]).concat(hi[16..hi.len()])).ok).toEqual(false);
     List(Int) bad = up[0..20].concat([up[20] ^ 1]).concat(up[21..up.len()]);
     expect(data_open(a.keys, bad).ok).toEqual(false);
     expect(data_open(kc, up).ok).toEqual(false);
@@ -171,6 +174,8 @@ test "file helper: a put, a resume, a get, and refusals" {
     List(Int) o = xfer_answer(home, xfer_req(2, "f.txt", [0]));
     expect(hex_encode(o)).toEqual("00" + "0000000000000000" + "00000000");
     expect(hex_encode(xfer_answer(home, xfer_req(3, "f.txt", u64_be(0))))).toEqual("00");
+    // A negative start (the high bit set) is refused, not sliced to an abort.
+    expect(xfer_answer(home, xfer_req(3, "f.txt", [255, 255, 255, 255, 255, 255, 0, 0]))[0]).toEqual(1);
     expect(hex_encode(xfer_answer(home, xfer_req(4, "f.txt", data)))).toEqual("00");
     expect(hex_encode(xfer_answer(home, xfer_req(5, "f.txt", u64_be(data.len()).concat(sha256_bytes(data)))))).toEqual("00");
     expect(xfer_answer(home, xfer_req(5, "f.txt", u64_be(1).concat(sha256_bytes(data))))[0]).toEqual(1);

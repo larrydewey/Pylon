@@ -321,7 +321,9 @@ pub type DataIn = { Bool ok; Int ctr; List(Int) payload; };
 @requires(declassify)
 pub DataIn data_open(SessionKeys k, List(Int) pkt) {
     List(Secret(UInt(8))) none = [];
-    if (pkt.len() < 32 || pkt[0] != 4 || rd32(pkt, 4) != k.my_idx) { return DataIn {.ok = false, .ctr = 0, .payload = []}; }
+    // A counter with its top bit set is refused: the nonce keeps 63 bits
+    // (le64), so it would repeat the nonce of the counter without it.
+    if (pkt.len() < 32 || pkt[0] != 4 || rd32(pkt, 4) != k.my_idx || pkt[15] >= 128) { return DataIn {.ok = false, .ctr = 0, .payload = []}; }
     Int ctr = rd64(pkt, 8);
     Option(List(Secret(UInt(8)))) pt = chacha20poly1305g_decrypt(k.rx, nonce_of(ctr), pkt[16..pkt.len()], []);
     List(Int) b = match pt { None => [], Some(x) => pub_plain(x) };

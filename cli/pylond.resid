@@ -1,6 +1,6 @@
 // pylond: the Pylon protocol's server end (SPEC 8, 9, 10). EXPERIMENTAL.
 //
-//   pylond serve --run DIR [--idle SECONDS] [--keep SECONDS] [--ephemeral]
+//   pylond serve --run DIR --build SHA256 [--idle SECONDS] [--keep SECONDS] [--ephemeral]
 //                [--allow-unconfined]
 //
 // Started by `pylon` over a verified SSH channel, as the principal. It
@@ -55,6 +55,7 @@ import "../core/link.resid";
 import "../core/term.resid";
 import "../core/files.resid";
 import "../core/addr.resid";
+import "../core/rundir.resid";
 
 @requires(network)
 List(Int) read_stdin(Int n, List(Int) acc) {
@@ -83,8 +84,21 @@ Str server_addr() {
 }
 
 // The daemon's control socket, per server address (a daemon serves the
-// address it bound) and protocol version.
-Str ctl_path(Str dir, Str addr) { return dir + "/ctl-v1-" + str_replace(addr, ":", "_") + ".sock"; }
+// address it bound), protocol version, build and the choices that bound
+// what it may do. A later `pylond serve` hands its client to a running
+// daemon only when that daemon is the same build (the one the client
+// checked against the release log and pushed) started with the same
+// choices: a daemon of an older release, an unverified build, or one
+// allowed to run unconfined never serves a client that did not choose it.
+Str ctl_path(Str dir, Str addr, Args a) { return daemon_socket(dir, "ctl", daemon_tag(a), addr); }
+Str xfer_path(Str dir, Str addr, Args a) { return daemon_socket(dir, "xfer", daemon_tag(a), addr); }
+
+// The build's hash (its first 16 hex digits) and the choices: e
+// ephemeral, u unconfined, b always busy (a test hook), idle and keep.
+Str daemon_tag(Args a) {
+    return a.build + "-" + (if (a.ephemeral) { "e" } else { "" }) + (if (a.unconfined) { "u" } else { "" }) + (if (a.busy) { "b" } else { "" })
+        + "i" + f"{a.idle}" + "k" + f"{a.keep}";
+}
 
 Int peer_ns() { return 900000000000; }          // 15 minutes
 Int ephemeral_ns() { return 60000000000; }
@@ -269,7 +283,13 @@ Srv datagrams(Srv v, Int now, Int budget) {
     if (d.len() == 0) { return v; }
     if (!dg_ok(d)) { return datagrams(v, now, budget - 1); }
     Int i = link_peer(v.peers, d, 0);
-    Srv n = if (i >= 0) { sv_seen(sv_peers(v, put_peer(v.peers, i, pr_link(v.peers[i], link_input(v.peers[i].l, d, now)))), now) } else { handshake(v, d, now) };
+    // Only an authenticated datagram (link_input took it: last_rx is now)
+    // keeps the daemon from idling out; any datagram with a peer's index
+    // did, so anyone who saw one could keep it, and its sessions, alive.
+    if (i < 0) { return datagrams(handshake(v, d, now), now, budget - 1); }
+    Link nl = link_input(v.peers[i].l, d, now);
+    Srv got = sv_peers(v, put_peer(v.peers, i, pr_link(v.peers[i], nl)));
+    Srv n = if (nl.last_rx == now) { sv_seen(got, now) } else { got };
     return datagrams(n, now, budget - 1);
 }
 
@@ -474,7 +494,7 @@ XL put_step(Link l, Xf x, Int fd, Bool lost, Int now) {
     if (x.stage == 0) {
         Int start = be64_at(in, 0);
         Int size = be64_at(in, 8);
-        Bool fits = start % file_chunk() == 0 && start <= x.have && start <= size && size <= file_max();
+        Bool fits = start >= 0 && size >= 0 && start % file_chunk() == 0 && start <= x.have && start <= size && size <= file_max();
         List(Int) r = if (fits) { xcall(fd, xfer_req(3, x.path, u64_be(start))) } else { [0] };
         Str err = if (!fits) { "malformed request" } else { answer_err(r) };
         Xf x1 = xf_out(xf_put(x, start, size, in[16..48], 0, err), 1, x.out, x.sent);
@@ -511,7 +531,7 @@ XL put_step(Link l, Xf x, Int fd, Bool lost, Int now) {
 // (Landlock, every right but execute, and the same seccomp filter), and
 // answers the daemon's requests (core/files.resid, xfer_answer) until the
 // daemon goes. It never reads the network.
-@requires(args, network, environment, filesystem)
+@requires(args, network, environment, filesystem, process)
 Int xfer_main() {
     if (args.count() != 3) { return 2; }
     Int c = resid_unix_connect(args.get(2));
@@ -841,21 +861,27 @@ Int hang_up(List(Tty) ts, Int i) {
 // Start
 // ============================================================================
 
-type Args = { Str run; Int idle; Int keep; Bool ephemeral; Bool unconfined; Bool ok; Bool busy; };
+type Args = { Str run; Int idle; Int keep; Bool ephemeral; Bool unconfined; Bool ok; Bool busy; Str build; };
+
+Bool hex_build(Str h) { return str_len(h) == 64 && hex_lower(bytes_of(h), 0); }
+Bool hex_lower(List(Int) b, Int i) { return i >= b.len() || (((b[i] >= 48 && b[i] <= 57) || (b[i] >= 97 && b[i] <= 102)) && hex_lower(b, i + 1)); }
 
 @requires(args)
 Args parse(Int i, Args a) {
     if (i >= args.count()) { return a; }
     Str f = args.get(i);
     Bool num = i + 1 < args.count() && str_is_int(args.get(i + 1)) && str_parse_int(args.get(i + 1)) > 0;
-    if (f == "--ephemeral") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = true, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy}); }
-    if (f == "--run" && i + 1 < args.count()) { return parse(i + 2, Args {.run = args.get(i + 1), .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy}); }
-    if (f == "--idle" && num) { return parse(i + 2, Args {.run = a.run, .idle = str_parse_int(args.get(i + 1)), .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy}); }
-    if (f == "--keep" && num) { return parse(i + 2, Args {.run = a.run, .idle = a.idle, .keep = str_parse_int(args.get(i + 1)), .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy}); }
+    if (f == "--ephemeral") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = true, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build}); }
+    if (f == "--run" && i + 1 < args.count()) { return parse(i + 2, Args {.run = args.get(i + 1), .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build}); }
+    if (f == "--idle" && num) { return parse(i + 2, Args {.run = a.run, .idle = str_parse_int(args.get(i + 1)), .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build}); }
+    if (f == "--keep" && num) { return parse(i + 2, Args {.run = a.run, .idle = a.idle, .keep = str_parse_int(args.get(i + 1)), .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build}); }
     // A test hook: always under load, so every handshake needs a cookie.
-    if (f == "--test-busy") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = true}); }
-    if (f == "--allow-unconfined") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = true, .ok = a.ok, .busy = a.busy}); }
-    return Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = false, .busy = a.busy};
+    if (f == "--test-busy") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = true, .build = a.build}); }
+    // The build's SHA-256, which the start command checked the file
+    // against just before running it (core/pyclient.resid run_command).
+    if (f == "--build" && i + 1 < args.count() && hex_build(args.get(i + 1))) { return parse(i + 2, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = args.get(i + 1)}); }
+    if (f == "--allow-unconfined") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = true, .ok = a.ok, .busy = a.busy, .build = a.build}); }
+    return Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = false, .busy = a.busy, .build = a.build};
 }
 
 @requires(args, network, environment, declassify, clock(readonly), process, filesystem)
@@ -869,16 +895,19 @@ Int main() {
 // creatable anywhere and nothing readable but beneath /etc (the
 // resolver's files), and the runtime's seccomp filter. Sockets and
 // terminals already open stay usable. 1 confined, 0 no Landlock, -1 failed.
+@requires(process)
 Int daemon_confine() {
     List(Str) nowhere = [];
-    return resid_sandbox_confine(nowhere, ["/etc"]);
+    // TCP bind stays allowed: -R binds the server's loopback ports a client
+    // asks for after this (rt_tcp_listen binds loopback only).
+    return resid_sandbox_confine_listening(nowhere, ["/etc"]);
 }
 
 // `pylond check-confinement FILE`: the daemon's confinement applied to
 // this process, which then tries to read FILE, append to it and create a
 // file beside it, and says what happened (the test suite's view of what a
 // compromised daemon could do; it only ever takes rights away).
-@requires(filesystem)
+@requires(filesystem, process)
 Int check_confinement(Str file) {
     Int conf = daemon_confine();
     if (conf != 1) { println("not confined (" + f"{conf}" + ")"); return 1; }
@@ -894,13 +923,13 @@ Str allowed(Bool b) { return if (b) { "allowed" } else { "refused" }; }
 
 @requires(args, network, environment, declassify, clock(readonly), process)
 Int serve_main() {
-    if (args.count() < 2 || args.get(1) != "serve") { eprintln("usage: pylond serve --run DIR [--idle SECONDS] [--keep SECONDS] [--ephemeral]"); return 2; }
-    Args a = parse(2, Args {.run = "", .idle = 600, .keep = 604800, .ephemeral = false, .unconfined = false, .ok = true, .busy = false});
-    if (!a.ok || str_len(a.run) == 0) { eprintln("usage: pylond serve --run DIR [--idle SECONDS] [--keep SECONDS] [--ephemeral]"); return 2; }
+    if (args.count() < 2 || args.get(1) != "serve") { eprintln("usage: pylond serve --run DIR --build SHA256 [--idle SECONDS] [--keep SECONDS] [--ephemeral]"); return 2; }
+    Args a = parse(2, Args {.run = "", .idle = 600, .keep = 604800, .ephemeral = false, .unconfined = false, .ok = true, .busy = false, .build = ""});
+    if (!a.ok || str_len(a.run) == 0 || str_len(a.build) == 0) { eprintln("usage: pylond serve --run DIR --build SHA256 [--idle SECONDS] [--keep SECONDS] [--ephemeral]"); return 2; }
     Str addr = server_addr();
     if (str_len(addr) == 0) { eprintln("pylond: not started over SSH (no SSH_CONNECTION)"); return 2; }
     List(Int) hello = read_stdin(boot_hello_len(), []);
-    Str path = ctl_path(a.run, addr);
+    Str path = ctl_path(a.run, addr, a);
     // A daemon already serving this address takes the new client.
     Int c = resid_unix_connect(path);
     if (c >= 0) {
@@ -916,7 +945,7 @@ Int serve_main() {
     if (broker < 0) { eprintln("pylond: cannot start the terminal broker"); return 1; }
     // The file helper, the only process of pylond's that can touch a file
     // (without it, terminals and forwards work and transfers are refused).
-    Int xfer = start_xfer(a.run + "/xfer-v1-" + str_replace(addr, ":", "_") + ".sock");
+    Int xfer = start_xfer(xfer_path(a.run, addr, a));
     _ = if (xfer < 0) { eprintln("pylond: cannot start the file helper; file transfers are refused") } else { true };
     Int ctl = resid_unix_listen(path);
     if (ctl < 0) { eprintln("pylond: cannot listen on " + path); return 1; }

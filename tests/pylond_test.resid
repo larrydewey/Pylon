@@ -1,0 +1,21 @@
+// pylond's sockets (core/rundir.resid).
+
+import "crypto.resid";
+import "../core/rundir.resid";
+
+// The longest tag pylond makes: a build's SHA-256, every flag, long times.
+Str tag(Str c) { return c + "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-eubi9999999999k9999999999"; }
+
+test "a session daemon's sockets fit a Unix socket path, for any address" {
+    Str run = "/run/user/1876600001/pylon-1876600001";
+    Str addr = "2a02:8071:5e8a:1f00:9c4b:2dff:fe31:a7c1";
+    expect(str_len(daemon_socket(run, "ctl", tag("0"), addr)) <= 107).toBe(true);
+    expect(str_len(daemon_socket(run, "xfer", tag("0"), addr)) <= 107).toBe(true);
+}
+
+test "another build or other choices name another daemon" {
+    expect(daemon_socket("/r", "ctl", tag("0"), "10.0.0.1") == daemon_socket("/r", "ctl", tag("0"), "10.0.0.1")).toBe(true);
+    expect(daemon_socket("/r", "ctl", tag("0"), "10.0.0.1") == daemon_socket("/r", "ctl", tag("1"), "10.0.0.1")).toBe(false);
+    expect(daemon_socket("/r", "ctl", tag("0"), "10.0.0.1") == daemon_socket("/r", "ctl", tag("0"), "10.0.0.2")).toBe(false);
+    expect(daemon_socket("/r", "ctl", tag("0"), "10.0.0.1") == daemon_socket("/r", "xfer", tag("0"), "10.0.0.1")).toBe(false);
+}

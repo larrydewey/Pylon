@@ -1,0 +1,12 @@
+// pylond's sockets in its per-user run directory (SPEC 8.3, 10.3).
+
+import "crypto.resid";
+
+// The socket of `kind` ("ctl", "xfer") of the session daemon for server
+// address `addr` that `tag` names (its build and the choices that bound
+// what it may do). Named by a digest of both, so the path stays short: a
+// Unix socket's path has room for 107 bytes, and an IPv6 address and a
+// long run directory already take most of them.
+pub Str daemon_socket(Str dir, Str kind, Str tag, Str addr) {
+    return dir + "/" + kind + "-v2-" + str_slice(hex_encode(sha256_bytes(bytes_of(tag + " " + addr))), 0, 32) + ".sock";
+}

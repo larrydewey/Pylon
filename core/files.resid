@@ -207,6 +207,7 @@ List(Int) put_open(Str path, Bool resume) {
 // put-start: the file cut back to the chunks both sides share (or emptied).
 @requires(filesystem)
 List(Int) put_start(Str path, Int start) {
+    if (start < 0) { return refusal("malformed request"); }
     if (start == 0) { return if (filesystem.write_bytes(path, [])) { [0] } else { refusal("cannot write the file") }; }
     List(UInt(8)) old = if (filesystem.exists(path) && !filesystem.is_dir(path)) { filesystem.read_bytes_u8(path) } else { [] };
     if (old.len() < start) { return refusal("the file changed during the transfer"); }

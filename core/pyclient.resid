@@ -24,13 +24,17 @@ pub Str push_command(Str hash) {
 
 // The command that starts it: the hash checked again, then exec, with a
 // 0700 per-user directory for the session daemon's control socket
-// (pylond refuses one it does not own or that others can enter).
+// (pylond refuses one it does not own or that others can enter): in the
+// user's runtime directory (XDG_RUNTIME_DIR, else /run/user/UID) when it
+// is theirs, and only without one in /tmp, where another user could take
+// the name first (then pylond refuses it and Pylon stays on SSH). Not under
+// ~/.cache: Resid refuses a socket path with a hidden component.
 pub Str run_command(Str hash, Int idle, Bool ephemeral, Bool unconfined) { return run_command_b(hash, idle, ephemeral, unconfined, false); }
 
 // busy: a test hook (PYLON_TEST_BUSY) that starts pylond always under load.
 pub Str run_command_b(Str hash, Int idle, Bool ephemeral, Bool unconfined, Bool busy) {
-    return "f=\"$HOME/.cache/pylon/pylond-" + hash + "\"; r=\"${XDG_RUNTIME_DIR:-/tmp}/pylon-$(id -u)\"; (umask 077; mkdir -p \"$r\") && "
-        + "test \"$(sha256sum \"$f\" | cut -c1-64)\" = " + hash + " && exec \"$f\" serve --run \"$r\" --idle " + f"{idle}" + (if (ephemeral) { " --ephemeral" } else { "" }) + (if (unconfined) { " --allow-unconfined" } else { "" }) + (if (busy) { " --test-busy" } else { "" });
+    return "f=\"$HOME/.cache/pylon/pylond-" + hash + "\"; u=$(id -u); x=\"${XDG_RUNTIME_DIR:-/run/user/$u}\"; r=\"/tmp/pylon-$u\"; if [ -d \"$x\" ] && [ -O \"$x\" ]; then r=\"$x/pylon-$u\"; fi; (umask 077; mkdir -p \"$r\") && "
+        + "test \"$(sha256sum \"$f\" | cut -c1-64)\" = " + hash + " && exec \"$f\" serve --run \"$r\" --build " + hash + " --idle " + f"{idle}" + (if (ephemeral) { " --ephemeral" } else { "" }) + (if (unconfined) { " --allow-unconfined" } else { "" }) + (if (busy) { " --test-busy" } else { "" });
 }
 
 // The host's machine type (`uname -m`), for picking the pylond build:
@@ -41,7 +45,7 @@ pub type Arch = { Conn c; Str arch; Str err; };
 pub Arch host_arch(Conn c0) {
     Chan ch = open_session(c0);
     if (!chan_ok(ch)) { return Arch {.c = ch.c, .arch = "", .err = ch.err}; }
-    Chan done = pump(send_eof(exec(capturing(ch), "uname -m")));
+    Chan done = pump_kept(send_eof(exec(capturing(ch), "uname -m")), 4096);
     if (!chan_ok(done)) { return Arch {.c = done.c, .arch = "", .err = done.err}; }
     // uname's line without its newline (ascii_text would show it as "?").
     Str a = str_trim(ascii_text(no_eol(kept(done))));
@@ -61,7 +65,7 @@ pub Pushed push_pylond(Conn c0, List(Int) bin, Str hash) {
     if (!chan_ok(ch)) { return Pushed {.c = ch.c, .err = ch.err}; }
     Chan ex = exec(capturing(ch), push_command(hash));
     Chan sent = send_eof(send_data(ex, bin));
-    Chan done = pump(sent);
+    Chan done = pump_kept(sent, 65536);
     if (!chan_ok(done)) { return Pushed {.c = done.c, .err = done.err}; }
     Bool ok = str_contains(ascii_text(kept(done)), "PYLOND-OK");
     return Pushed {.c = done.c, .err = if (ok) { "" } else { "the host did not store pylond with the expected hash" }};
@@ -632,7 +636,7 @@ Fx get_bytes(Fx x, Bool ended) {
         if (x.buf.len() < 49) { return if (ended) { fx_end(x, "pylond sent a malformed answer") } else { x }; }
         Int size = be64_at(x.buf, 1);
         Int start = be64_at(x.buf, 9);
-        Bool fits = start % file_chunk() == 0 && start <= x.data.len() && start <= size && size <= file_max();
+        Bool fits = start >= 0 && size >= 0 && start % file_chunk() == 0 && start <= x.data.len() && start <= size && size <= file_max();
         if (!fits) { return fx_end(x, "pylond sent a malformed answer"); }
         // The local file cut back to the chunks pylond has too (or emptied).
         Bool ready = if (x.data.len() == start && start > 0) { true } else { filesystem.write_bytes(x.local, bytes_int(x.data[0..start])) };

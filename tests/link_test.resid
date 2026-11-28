@@ -1,0 +1,147 @@
+// The Pylon protocol's link (core/link.resid) in one process: streams to
+// local sockets.
+
+import "crypto.resid";
+import "word.resid";
+import "../core/wire.resid";
+import "../core/proto.resid";
+import "../core/link.resid";
+
+type Pair = { SessionKeys c; SessionKeys s; };
+
+@requires(declassify)
+Pair key_pair() {
+    BootC bc = boot_client_new();
+    Static st = static_new();
+    BootS served = boot_serve(boot_hello(bc), st, 40123);
+    Boot cb = boot_finish(bc, served.reply);
+    Pending p = hs_init(cb, bc.c, 1000000000);
+    Answered a = hs_respond(served.boot, st, p.pkt);
+    return Pair {.c = hs_finish(cb, bc.c, p, a.resp), .s = a.keys};
+}
+
+@requires(declassify)
+SessionKeys client_keys() {
+    BootC bc = boot_client_new();
+    Static s = static_new();
+    BootS served = boot_serve(boot_hello(bc), s, 40123);
+    Boot cb = boot_finish(bc, served.reply);
+    Pending p = hs_init(cb, bc.c, 1000000000);
+    Answered a = hs_respond(served.boot, s, p.pkt);
+    return hs_finish(cb, bc.c, p, a.resp);
+}
+
+List(Int) data_frame(Int sid, Int off, List(Int) b) { return [2].concat(u32_be(sid)).concat(u64_be(off)).concat(b); }
+
+// DATA frames of 32 KiB for sid from off on, n of them, each taken at
+// its offset (what the link has received so far is where the next one
+// starts, so frames past a full inbox are sent again, as a peer would).
+@requires(network, declassify)
+Link feed(Link l, Int sid, List(Int) chunk, Int n, Int now) {
+    if (n <= 0) { return l; }
+    Int at = l.streams[0].recv;
+    return feed(on_frame(l, data_frame(sid, at, chunk), now), sid, chunk, n - 1, now);
+}
+
+@requires(network, declassify, clock(readonly))
+test "a forward's socket that takes nothing never stalls the link" {
+    Int port = 30000 + random_bytes(1)[0] * 64 + random_bytes(1)[0] % 64;
+    Int lfd = resid_tcp_listen(port);
+    expect(lfd >= 0).toBe(true);
+    Int cfd = resid_tcp_connect("127.0.0.1", port);
+    Int afd = resid_tcp_accept(lfd);
+    expect(cfd >= 0 && afd >= 0).toBe(true);
+    Int udp = resid_udp_bind_at("127.0.0.1", 0);
+    Int t0 = clock.monotonic_ns();
+    Link l0 = accept_connect(link_new(false, udp, [127, 0, 0, 1], 9, client_keys(), t0), 2, cfd, t0);
+    // 8 MiB offered to a socket whose reader never reads: the kernel's
+    // buffers fill, the link holds at most a window more, and refuses
+    // (does not acknowledge) the rest; no call waits on the socket.
+    List(Int) chunk = fill_bytes(32768, 120, []);
+    Link l1 = feed(l0, 2, chunk, 256, t0);
+    Int took = clock.monotonic_ns() - t0;
+    expect(took < 3000000000).toBe(true);
+    expect(l1.streams[0].recv < 8388608).toBe(true);
+    expect(unwritten(l1, 2) <= 262144).toBe(true);
+    // What the reader then takes makes room: the next turn writes more.
+    Int before = unwritten(l1, 2);
+    Int got = drain_some(afd, 4194304, 0);
+    Link l2 = retransmit(l1, 0, clock.monotonic_ns());
+    expect(got > 0).toBe(true);
+    expect(unwritten(l2, 2) < before || before == 0).toBe(true);
+    _ = resid_tcp_close(afd);
+    _ = resid_tcp_close(lfd);
+}
+
+List(Int) fill_bytes(Int n, Int v, List(Int) acc) { return if (acc.len() >= n) { acc } else { fill_bytes(n, v, acc.concat([v, v, v, v, v, v, v, v])) }; }
+
+// Up to n bytes read from fd, as long as some arrive within a moment.
+@requires(network)
+Int drain_some(Int fd, Int n, Int got) {
+    if (got >= n) { return got; }
+    List(Int) r = resid_tcp_poll([fd], [1], 200);
+    if (r.len() == 0 || (r[0] & 1) == 0) { return got; }
+    List(Int) d = resid_tcp_recv_some(fd, 65536);
+    if (d.len() == 0) { return got; }
+    return drain_some(fd, n, got + d.len());
+}
+
+// A datagram as the runtime gives it: IPv4 source, port, packet.
+List(Int) dgram(List(Int) addr, Int port, List(Int) pkt) { return [4].concat(addr).concat([port / 256, port % 256]).concat(pkt); }
+
+@requires(network, declassify)
+test "pylond follows the client's newest packet, not a late or raced copy" {
+    Pair k = key_pair();
+    Link l0 = link_new(true, -1, [10, 0, 0, 1], 1000, k.s, 0);
+    List(Int) b = [10, 0, 0, 2];
+    List(Int) a = [10, 0, 0, 3];
+    // Counter 6 from B: the link moves to B.
+    Link l1 = link_input(l0, dgram(b, 2000, data_seal(k.c, 6, [6])), 1);
+    expect(hex_encode(l1.addr)).toEqual(hex_encode(b));
+    // Counter 5 (older, still in the window) from A: taken, but no move.
+    Link l2 = link_input(l1, dgram(a, 3000, data_seal(k.c, 5, [6])), 2);
+    expect(l2.last_rx).toEqual(2);
+    expect(hex_encode(l2.addr)).toEqual(hex_encode(b));
+    expect(l2.port).toEqual(2000);
+    // Counter 7 from A: newest, the link moves.
+    Link l3 = link_input(l2, dgram(a, 3000, data_seal(k.c, 7, [6])), 3);
+    expect(hex_encode(l3.addr)).toEqual(hex_encode(a));
+}
+
+@requires(network, declassify)
+test "a repeated FIN at any offset is acknowledged at the stream's end" {
+    Pair k = key_pair();
+    Link l0 = open_shell(link_new(false, -1, [10, 0, 0, 1], 1000, k.c, 0), 24, 80, 0);
+    Int sid = l0.streams[0].id;
+    Link l1 = on_frame(l0, [4].concat(u32_be(sid)).concat(u64_be(0)), 1);
+    expect(peer_ended(l1, sid)).toBe(true);
+    // Offset 2^63 - 1: acknowledging off + 1 overflowed and aborted.
+    Link l2 = on_frame(l1, [4].concat(u32_be(sid)).concat([127, 255, 255, 255, 255, 255, 255, 255]), 2);
+    expect(peer_ended(l2, sid)).toBe(true);
+}
+
+@requires(network, declassify)
+Link opens(Link l, Int sid, Int n) {
+    if (n <= 0) { return l; }
+    return opens(on_frame(l, [15].concat(u32_be(sid)).concat([0, 80]), 0), sid + 2, n - 1);
+}
+
+@requires(network, declassify)
+test "a peer opens a bounded number of streams" {
+    Pair k = key_pair();
+    Link l = opens(link_new(false, -1, [10, 0, 0, 1], 1000, k.c, 0), 2, 1000);
+    expect(l.ev.connects.len() + l.streams.len() <= max_streams()).toBe(true);
+}
+
+@requires(network, declassify)
+Link shells(Link l, Int sid, Int n) {
+    if (n <= 0) { return l; }
+    return shells(on_frame(l, [7].concat(u32_be(sid)).concat([0, 24, 0, 80]), 0), sid + 2, n - 1);
+}
+
+@requires(network, declassify)
+test "terminals count against the same bound" {
+    Pair k = key_pair();
+    Link l = shells(link_new(true, -1, [10, 0, 0, 1], 1000, k.s, 0), 1, 300);
+    expect(l.streams.len() <= max_streams()).toBe(true);
+}
