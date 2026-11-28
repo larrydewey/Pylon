@@ -91,6 +91,8 @@ check "pin refuses a wrong fingerprint"        1 "NOT pinned" \
     "$PYLON" pin -p $PORT 127.0.0.1 "$(fp host_other.pub)"
 check "pin accepts the out-of-band fingerprint" 0 "pinned" \
     "$PYLON" pin -p $PORT 127.0.0.1 "$(fp host_ed25519.pub)"
+check "pin: the pins are the owner's alone (0600)" 0 "600" \
+    stat -c %a "$PYLON_HOME/known_hosts"
 check "exec, stdout and exit status"           7 "hello" \
     "$PYLON" -p $PORT "$USER_NAME@127.0.0.1" 'echo hello; exit 7'
 check "used publickey-hostbound"               0 "" \
@@ -204,6 +206,12 @@ check "sshfp: the records validate from the test root" 0 "SHA-256 record(s) for 
     dns "$PYLON" sshfp localhost
 check "sshfp: the test anchor is ignored unless every resolver is loopback" 1 "ignoring PYLON_TEST_DNSSEC_ANCHOR" \
     env PYLON_HOME="$DNSH" PYLON_DNS="127.0.0.1:$(cat dns.port),192.0.2.1:53" PYLON_TEST_DNSSEC_ANCHOR="$(cat dns.anchor)" "$PYLON" -p $PORT "$USER_NAME@localhost" true
+# Through a jump host the name is the jump host's to resolve: SSHFP
+# records validated here do not let a key in.
+dns "$PYLON" pin -p $PORT 127.0.0.1 "$(fp host_ed25519.pub)" > /dev/null
+check "sshfp: never through a jump host (it resolves the name)" 1 "does not trust a key on first use" \
+    dns "$PYLON" -J "$USER_NAME@127.0.0.1:$PORT" -p $PORT "$USER_NAME@localhost" true
+rm -rf "$DNSH"
 check "sshfp: an unpinned host is accepted through them, and pinned" 0 "matches its DNSSEC-validated SSHFP record" \
     dns "$PYLON" -p $PORT "$USER_NAME@localhost" "echo via-sshfp"
 check "sshfp: the pin is recorded with its source" 0 "sshfp localhost:$PORT $(fp host_ed25519.pub) DNSSEC-validated in localhost." \
@@ -425,6 +433,14 @@ check "sftp: refuses to replace a local file"  1 "not replaced" \
     "$PYLON" get -p $PORT "$USER_NAME@127.0.0.1:$RDIR/up.bin" down.bin
 check "sftp: --force replaces it"              0 "3145728 bytes" \
     "$PYLON" get -p $PORT --force "$USER_NAME@127.0.0.1:$RDIR/up.bin" down.bin
+ln -s "$WORK/elsewhere.bin" dangling.bin
+check "sftp: a download never writes through a link" 1 "cannot write dangling.bin" \
+    "$PYLON" get -p $PORT "$USER_NAME@127.0.0.1:$RDIR/up.bin" dangling.bin
+check "sftp: ... and the link's target was not made" 1 "" test -e "$WORK/elsewhere.bin"
+check "sftp: put refuses to replace a remote file" 1 "replaced only with --force" \
+    "$PYLON" put -p $PORT up.bin "$USER_NAME@127.0.0.1:$RDIR/up.bin"
+check "sftp: put --force replaces it"          0 "3145728 bytes" \
+    "$PYLON" put -p $PORT --force up.bin "$USER_NAME@127.0.0.1:$RDIR/up.bin"
 check "sftp: an empty file"                    0 "0 bytes" \
     "$PYLON" put -p $PORT empty.bin "$USER_NAME@127.0.0.1:$RDIR/empty.bin"
 check "sftp: a missing remote file"            1 "cannot open" \
@@ -477,6 +493,8 @@ check "sftp app: a move never replaces"           0 'move onto a file refused: .
 check "sftp app: no directory into itself"        0 'copy into itself refused' cat app_sftp.out
 check "sftp app: a free name for a copy"          0 'free name up copy.bin' cat app_sftp.out
 check "sftp app: the tree after it all"           0 'list moved.bin new' cat app_sftp.out
+check "sftp app: 24 MB of uploads in one session, memory flat" 0 "" \
+    awk '/^peak MB/ { exit !($3 < 128) }' app_sftp.out
 
 # --- ProxyJump ------------------------------------------------------------------
 # A second sshd is the target, with its own host key; the first is the jump.
@@ -596,12 +614,20 @@ if [ -x "$PYLOND" ]; then
     for _ in $(seq 100); do grep -q "forwarding" pp.log && break; sleep 0.2; done
     PPORT=$(sed -n 's/.*session to 127.0.0.1:\([0-9]*\).*/\1/p' pp.log)
     check "pylon protocol: SSH closed after the bootstrap" 0 "SSH closed" cat pp.log
+check "pylond: its run directory is the user's runtime directory when there is one" 0 "" \
+    bash -c "x=\${XDG_RUNTIME_DIR:-/run/user/\$(id -u)}; ! [ -O \"\$x\" ] || [ -d \"\$x/pylon-\$(id -u)\" ]"
     check "pylon protocol: a file through -L"      0 "pylon-proto-ok" \
         curl -s -m 10 "http://127.0.0.1:$L2/small.txt"
     check "pylon protocol: 3 MB intact (reliable streams)" 0 "$(sha256sum www2/big.bin | cut -d' ' -f1)" \
         bash -c "curl -s -m 60 http://127.0.0.1:$L2/big.bin | sha256sum"
     check "pylond: stored by hash, 0500 in a 0700 directory" 0 "500 700" \
         bash -c "stat -c %a \$HOME/.cache/pylon/pylond-* | head -1 | tr '\\n' ' '; stat -c %a \$HOME/.cache/pylon"
+    # An independent client written from SPEC 9.7 (tests/pylon_ref.py, on
+    # pyca/cryptography) speaks the protocol pylond speaks.
+    RR=$(mktemp -d /tmp/pyr.XXXXXX); RH=$(mktemp -d /tmp/pyh.XXXXXX)
+    check "pylon protocol: an independent client from the SPEC interoperates" 0 "reference client: ok" \
+        python3 "$(dirname "$HOSTILE")/pylon_ref.py" "$PYLOND" "$RR/run" "$RH"
+    rm -rf "$RR" "$RH"
     check "pylond: silent to an unauthenticated datagram" 0 "no reply" \
         python3 -c "
 import socket, os
@@ -613,6 +639,15 @@ try:
 except socket.timeout:
     print('no reply')"
     kill $PP 2>/dev/null; wait $PP 2>/dev/null
+    # A session daemon serves only clients that pushed its own build with
+    # the same choices: another build (here an unverified one) gets a
+    # daemon of its own, never the running one.
+    cp "$PYLOND" pylond-other && printf 'other build' >> pylond-other
+    HB=$(sha256sum pylond-other | cut -d' ' -f1)
+    mkdir -p "$HOME/pylon-interop-$PORT"
+    check "pylond: another build is not served by the running daemon" 0 "" \
+        bash -c "'$PYLON' put -p $PORT --pylond-unverified --pylond pylond-other www2/small.txt '$USER_NAME@127.0.0.1:pylon-interop-$PORT/other.txt' > /dev/null 2>&1 && pgrep -f '^[^ ]*pylond-$HB serve' > /dev/null"
+    pkill -f "^[^ ]*pylond-$HB serve" 2>/dev/null
     # Names and IPv6: the link goes to the address the SSH connection reached.
     HD6="pylon-interop6-$PORT"; mkdir -p "$HOME/$HD6"
     "$PYLON" pin -p $PORT localhost "$(fp host_ed25519.pub)" > /dev/null
@@ -833,6 +868,40 @@ check "no-strict: a jump host is refused even with --allow-no-strict" 1 "never t
 check "no-strict: the jump host got no keyed packet" 0 "" \
     bash -c "test \$(grep -c SERVER-DECRYPTED pq3.log) -eq $NS0"
 kill $PQ 2>/dev/null; wait $PQ 2>/dev/null
+# A pinned host that turns hostile after the handshake (evil_server.py,
+# same host key): what it sends must never pass for Pylon's own output.
+EVIL="$(dirname "$HOSTILE")/evil_server.py"
+FRAMES="$(dirname "$HOSTILE")/frames_check.py"
+EV=""
+evil() { [ -n "$EV" ] && { kill $EV 2>/dev/null; wait $EV 2>/dev/null; }; python3 "$EVIL" $PQPORT $PQSEED "$1" > evil.log 2>&1 & EV=$!; sleep 0.5; }
+evil data-before-reply
+check "hostile host: data before a reply is not written as app frames" 0 "^frames: 4,1$" \
+    python3 "$FRAMES" "$PYLON" -p $PQPORT "$USER_NAME@127.0.0.1"
+check "hostile host: data before a reply reaches the terminal as its output" 0 "EVIL-BEFORE-REPLY" \
+    python3 "$FRAMES" "$PYLON" -p $PQPORT "$USER_NAME@127.0.0.1"
+check "hostile host: --app takes no COMMAND" 2 "not a COMMAND" \
+    "$PYLON" --app -p $PQPORT "$USER_NAME@127.0.0.1" true
+evil banner-refusal
+check "hostile host: every banner line is marked as the host's" 0 "" \
+    bash -c "! '$PYLON' -p $PQPORT '$USER_NAME@127.0.0.1' true 2>&1 >/dev/null | grep -q '^  '"
+check "hostile host: a banner is no refusal frame" 0 "^frames: 4,1$" \
+    python3 "$FRAMES" "$PYLON" -p $PQPORT "$USER_NAME@127.0.0.1"
+evil stderr-refusal
+check "hostile host: its error output is no refusal frame" 0 "^frames: 4,1$" \
+    python3 "$FRAMES" "$PYLON" -p $PQPORT "$USER_NAME@127.0.0.1"
+evil stderr-refusal
+check "hostile host: its error output is marked as the host's" 0 "^stderr: \[host\] pylon: me@corp" \
+    python3 "$FRAMES" "$PYLON" -p $PQPORT "$USER_NAME@127.0.0.1"
+evil methods-token
+check "hostile host: a method name of its choosing is not in the refusal" 0 "also accepts another method;" \
+    bash -c "python3 '$FRAMES' '$PYLON' -p $PQPORT '$USER_NAME@127.0.0.1' | grep -v evil.example"
+evil methods-inject
+check "hostile host: a real refusal comes as frame 11, method names unshown" 0 "^refusal: .*accepted none of the agent's keys" \
+    python3 "$FRAMES" "$PYLON" -p $PQPORT "$USER_NAME@127.0.0.1"
+evil flood-after-reply
+check "hostile host: a command's output past its bound ends the run, not memory" 1 "more than 1048576 bytes" \
+    bash -c "RESID_MEM_LIMIT=256 '$PYLON' authorize -p $PQPORT '$USER_NAME@127.0.0.1' '$(cut -d' ' -f1,2 user_ed25519.pub)' 2>&1"
+kill $EV 2>/dev/null; wait $EV 2>/dev/null
 else
     echo "skip pq: this Python's cryptography has no ML-KEM"
 fi
@@ -910,12 +979,12 @@ ssh-add -D -q; ssh-add -q user_ed25519
 start_sshd "HostKey $WORK/host_ed25519"
 
 # --- hostile servers (refused before any key exchange completes) -------------
-hostile() {   # scenario expected-substring
+hostile() {   # scenario expected-substring [pylon options]
     local hp=$((PORT + 1))
     python3 "$HOSTILE" $hp "$1" & local pid=$!
     sleep 0.4
     check "hostile: $1"                        1 "$2" \
-        "$PYLON" pin -p $hp 127.0.0.1 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        "$PYLON" pin ${3:-} -p $hp 127.0.0.1 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
     kill $pid 2>/dev/null; wait $pid 2>/dev/null
 }
 hostile no-strict    "strict key exchange"
@@ -924,6 +993,7 @@ hostile huge-length  "malformed packet"
 hostile long-banner  "banner line is too long"
 hostile ssh1         "does not speak SSH 2.0"
 hostile bad-padding  "malformed packet"
+hostile ignore-in-kex "unexpected message during key exchange" --allow-no-strict
 
 echo
 echo "$PASS passed, $FAIL failed"
