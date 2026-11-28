@@ -1,0 +1,226 @@
+(* VARIANT pylon_v1_quantum.pv: an attacker who takes discrete logs (a quantum computer): X25519 gives nothing; whatever still holds rests on ML-KEM and the SSH channel. Expected: Q1-Q2 (secrecy, harvest-now-decrypt-later included) and Q3, Q5 still true, since the psk comes from ML-KEM inside SSH *)
+
+(* The Pylon protocol, version 1 (SPEC 9.7, core/proto.resid): bootstrap
+   inside SSH, the UDP handshake, the first data packets.
+
+   A symbolic (Dolev-Yao) model for ProVerif 2.x:
+       proverif docs/model/pylon_v1.pv
+   Each query below states one property of SPEC 3 / 9 and prints whether
+   it holds. The model follows the code, not the target design of 9.2-9.3:
+
+   - The SSH channel (after the host key verified, SPEC 6) is a private
+     channel per client/server pair: it is the only thing that
+     authenticates the bootstrap (psk not bound to the SSH exchange hash,
+     SPEC 9.7 "Not yet"). The variant `ssh_spliced` below models a host
+     that relays a bootstrap to another host.
+   - X25519 is Diffie-Hellman with the usual commuting equation; ML-KEM is
+     a KEM whose shared secret only the holder of the decapsulation key
+     recovers; HMAC/HKDF and SHA-256 are random oracles; ChaCha20-Poly1305
+     is an AEAD that authenticates its associated data.
+   - The timestamp is a fresh value the responder records (it accepts each
+     only once, as pylond accepts only a newer one); mac1/mac2 are DoS
+     filters and are modelled only for what they reveal (mac1's key).
+   - Compromise: phase 1 leaks the long-term secrets (both statics, the
+     psk, the bootstrap KEM key) to state forward secrecy; the KCI
+     processes leak one side's static before the session.
+
+   Not modelled: the replay window and counters of data packets (a
+   sequence of AEAD nonces), roaming, cookies' DoS role, rekey timing,
+   streams. *)
+
+(* ---------------------------------------------------------------- types *)
+type key.
+type nonce.
+
+free c: channel.                              (* the network: UDP and anything else *)
+
+(* Diffie-Hellman (X25519) *)
+type G.
+type exponent.
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+fun dlog(G): exponent
+reduc forall x: exponent; dlog(exp(g, x)) = x.
+
+(* ML-KEM-768 *)
+type kemsk.
+type kempk.
+type kemct.
+fun kempub(kemsk): kempk.
+fun kemenc_ct(kempk, nonce): kemct.
+fun kemenc_ss(kempk, nonce): bitstring.
+fun kemdec(kemsk, kemct): bitstring
+reduc forall sk: kemsk, r: nonce; kemdec(sk, kemenc_ct(kempub(sk), r)) = kemenc_ss(kempub(sk), r).
+
+(* Hashes and key derivation (random oracles) *)
+fun H(bitstring): bitstring.
+fun hkdf_ck(bitstring, bitstring): bitstring.    (* HKDF2(ck, ikm).a: the next chaining key *)
+fun hkdf_k(bitstring, bitstring): key.           (* HKDF2(ck, ikm).b: a cipher key *)
+fun split_i2r(bitstring): key.                   (* HKDF2(ck, "").a *)
+fun split_r2i(bitstring): key.                   (* HKDF2(ck, "").b *)
+fun psk_of(bitstring, G, G, nonce): bitstring.   (* HKDF(salt label, K_kem, c_pub|s_pub|sid) *)
+fun mac1key(G, bitstring): key.                  (* SHA-256("pylon/1 mac1" | S | psk) *)
+fun mac(key, bitstring): bitstring.
+
+fun g2b(G): bitstring [data, typeConverter].
+fun pk2b(kempk): bitstring [data, typeConverter].
+fun ct2b(kemct): bitstring [data, typeConverter].
+fun n2b(nonce): bitstring [data, typeConverter].
+
+const h0: bitstring.        (* SHA-256("pylon/1 IKpsk-hybrid"), also ck0 *)
+const empty: bitstring.
+
+(* AEAD (ChaCha20-Poly1305 with a zero nonce, each key used once) *)
+fun aead(key, bitstring, bitstring): bitstring.  (* key, plaintext, associated data *)
+reduc forall k: key, m: bitstring, ad: bitstring; open(k, aead(k, m, ad), ad) = m.
+
+(* ------------------------------------------------------------- events *)
+event Bootstrapped(G, G, bitstring).               (* c_pub, s_pub, psk: both ends agreed *)
+event InitSent(G, G, G, nonce).                    (* c_pub, s_pub, e_c, timestamp *)
+event RespAccepted(G, G, G, G, nonce, key, key).   (* responder: c_pub, s_pub, e_c, e_s, ts, i2r, r2i *)
+event InitAccepted(G, G, G, G, key, key).          (* initiator: c_pub, s_pub, e_c, e_s, i2r, r2i *)
+event ClientSent(bitstring).                       (* a data payload the client sealed *)
+event ServerGot(G, bitstring).                     (* a data payload pylond opened, from c_pub *)
+
+(* The honest client's and pylond's static keys (they leak in phase 1),
+   and secret payloads they send each other, for secrecy queries. *)
+free cs: exponent [private].
+free ss: exponent [private].
+free up_secret: bitstring [private].
+free down_secret: bitstring [private].
+
+(* ------------------------------------------------------------ queries *)
+(* Q1-Q2 secrecy of data in both directions (and so of the session keys) *)
+query attacker(up_secret).
+query attacker(down_secret).
+(* Q3 pylond accepts a session only from the bootstrapped client that sent that init *)
+query ec: G, es: G, ts: nonce, k1: key, k2: key;
+    event(RespAccepted(exp(g, cs), exp(g, ss), ec, es, ts, k1, k2)) ==> event(InitSent(exp(g, cs), exp(g, ss), ec, ts)).
+(* Q4 ... once per init (timestamp freshness: no replayed init yields a second session) *)
+query ec: G, es: G, ts: nonce, k1: key, k2: key;
+    inj-event(RespAccepted(exp(g, cs), exp(g, ss), ec, es, ts, k1, k2)) ==> inj-event(InitSent(exp(g, cs), exp(g, ss), ec, ts)).
+(* Q5 the client accepts only keys pylond derived for it (mutual authentication, agreement on keys) *)
+query ec: G, es: G, ts: nonce, k1: key, k2: key;
+    event(InitAccepted(exp(g, cs), exp(g, ss), ec, es, k1, k2)) ==> event(RespAccepted(exp(g, cs), exp(g, ss), ec, es, ts, k1, k2)).
+(* Q6 data pylond accepts from the honest client in an honest session was sent by it *)
+query m: bitstring;
+    event(ServerGot(exp(g, cs), m)) ==> event(ClientSent(m)).
+
+(* ---------------------------------------------------------- processes *)
+(* The client (initiator) of one bootstrap and its handshakes. *)
+(* up: the payload this client sends (up_secret only to the honest pylond). *)
+let client(ssh: channel, cs: exponent, up: bitstring) =
+    new bdk: kemsk;
+    out(ssh, (exp(g, cs), kempub(bdk)));
+    in(ssh, (spub: G, bct: kemct, sid: nonce));
+    let kk = kemdec(bdk, bct) in
+    let psk = psk_of(kk, exp(g, cs), spub, sid) in
+    event Bootstrapped(exp(g, cs), spub, psk);
+    (* phase 1: the bootstrap secret leaks too (forward secrecy must rest
+       on the handshake's ephemerals alone) *)
+    (phase 1; out(c, psk)) | ! (
+    (* init *)
+    new ec: exponent; new edk: kemsk; new ts: nonce; new idx: nonce;
+    let h1 = H((h0, g2b(spub))) in
+    let h2 = H((h1, g2b(exp(g, ec)), pk2b(kempub(edk)))) in
+    let ck1 = hkdf_ck(h0, g2b(exp(spub, ec))) in
+    let ck2 = hkdf_ck(ck1, g2b(exp(spub, cs))) in
+    let ck2p = hkdf_ck(ck2, psk) in
+    let k1 = hkdf_k(ck2, psk) in
+    let enc = aead(k1, n2b(ts), h2) in
+    let h3 = H((h2, enc)) in
+    let body = (idx, exp(g, ec), kempub(edk), enc) in
+    event InitSent(exp(g, cs), spub, exp(g, ec), ts);
+    out(c, (body, mac(mac1key(spub, psk), body)));
+    (* response *)
+    in(c, ((=idx, es: G, ect: kemct, conf: bitstring), m1r: bitstring));
+    let h4 = H((h3, g2b(es), ct2b(ect))) in
+    let kq = kemdec(edk, ect) in
+    let ck3 = hkdf_ck(hkdf_ck(hkdf_ck(ck2p, g2b(exp(es, ec))), g2b(exp(es, cs))), kq) in
+    let k2 = hkdf_k(ck3, psk) in
+    let (=empty) = open(k2, conf, h4) in
+    let ckf = hkdf_ck(ck3, psk) in
+    let i2r = split_i2r(ckf) in
+    let r2i = split_r2i(ckf) in
+    event InitAccepted(exp(g, cs), spub, exp(g, ec), es, i2r, r2i);
+    (* data: the client's payload up; the server's down *)
+    event ClientSent(up);
+    out(c, aead(i2r, up, empty));
+    in(c, d: bitstring);
+    let msg = open(r2i, d, empty) in 0
+    ).
+
+(* pylond (responder) for one bootstrap. *)
+table seen(G, nonce).
+let server(ssh: channel, ss: exponent, down: bitstring) =
+    in(ssh, (cpub: G, bek: kempk));
+    new br: nonce; new sid: nonce;
+    let psk = psk_of(kemenc_ss(bek, br), cpub, exp(g, ss), sid) in
+    out(ssh, (exp(g, ss), kemenc_ct(bek, br), sid));
+    event Bootstrapped(cpub, exp(g, ss), psk);
+    ! (
+    in(c, ((idx: nonce, ec: G, ek: kempk, enc: bitstring), m1: bitstring));
+    if m1 = mac(mac1key(exp(g, ss), psk), (idx, ec, ek, enc)) then
+    let h1 = H((h0, g2b(exp(g, ss)))) in
+    let h2 = H((h1, g2b(ec), pk2b(ek))) in
+    let ck1 = hkdf_ck(h0, g2b(exp(ec, ss))) in
+    let ck2 = hkdf_ck(ck1, g2b(exp(cpub, ss))) in
+    let k1 = hkdf_k(ck2, psk) in
+    let n2b(ts) = open(k1, enc, h2) in
+    (* a timestamp is accepted once per client (pylond: newer than the last) *)
+    get seen(=cpub, =ts) in 0 else
+    insert seen(cpub, ts);
+    let ck2p = hkdf_ck(ck2, psk) in
+    let h3 = H((h2, enc)) in
+    new es: exponent; new kr: nonce;
+    let ect = kemenc_ct(ek, kr) in
+    let h4 = H((h3, g2b(exp(g, es)), ct2b(ect))) in
+    let ck3 = hkdf_ck(hkdf_ck(hkdf_ck(ck2p, g2b(exp(ec, es))), g2b(exp(cpub, es))), kemenc_ss(ek, kr)) in
+    let k2 = hkdf_k(ck3, psk) in
+    let conf = aead(k2, empty, h4) in
+    let ckf = hkdf_ck(ck3, psk) in
+    let i2r = split_i2r(ckf) in
+    let r2i = split_r2i(ckf) in
+    event RespAccepted(cpub, exp(g, ss), ec, exp(g, es), ts, i2r, r2i);
+    let body = (idx, exp(g, es), ect, conf) in
+    out(c, (body, mac(mac1key(exp(g, ss), psk), body)));
+    out(c, aead(r2i, down, empty));
+    in(c, d: bitstring);
+    let m = open(i2r, d, empty) in
+    event ServerGot(cpub, m)
+    ).
+
+(* A process the attacker may use as a dishonest client or server with
+   its own keys: it publishes them, so the attacker plays them. *)
+free pub_up: bitstring.
+free pub_down: bitstring.
+
+process
+    new ssh: channel;                    (* the honest pair's verified SSH channel *)
+    out(c, (exp(g, cs), exp(g, ss)));    (* public keys are public *)
+    (
+      (! client(ssh, cs, up_secret))
+    | (! server(ssh, ss, down_secret))
+    (* the attacker's own bootstraps with the honest server and the honest
+       client, over SSH channels it owns (it may claim any c_pub) *)
+    | (new assh: channel; out(c, assh); ! server(assh, ss, pub_down))
+    | (new assh2: channel; out(c, assh2); ! client(assh2, cs, pub_up))
+    (* phase 1: after the sessions, both statics leak *)
+    | (phase 1; out(c, (cs, ss)))
+    )
+
+(* Expected: Q1-Q6 true. Q1-Q2 hold with phase 1 leaking both statics and
+   the psk: forward secrecy rests on the handshake's ephemeral X25519 and
+   ephemeral ML-KEM alone.
+
+   Variants to run (copy and edit, each a separate file):
+   - pylon_v1_kci.pv: leak cs at the start (phase 0): Q5 (the client
+     authenticates pylond) must still hold, since the attacker lacks ss and
+     the ephemeral e_c; Q3 is expected to fail only with psk also leaked.
+   - pylon_v1_splice.pv: give the attacker a host that relays: the client's
+     bootstrap on ssh is forwarded by an attacker-run SSH server to the
+     honest pylond (model: the client's ssh channel is public, `out(c,
+     ssh)`): Q3/Q5 then hold only for the keys pylond sees, and
+     RespAccepted carries a c_pub the attacker relayed: the result shows
+     what binding H (SPEC 9.7 "Not yet") would add. *)

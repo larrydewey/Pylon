@@ -977,11 +977,23 @@ mac1  HMAC-SHA256(SHA-256("pylon/1 mac1" | S | psk), packet before mac1)[0..16]
 mac2  HMAC-SHA256(cookie, packet before mac2)[0..16], or zeros without a cookie
 ```
 
+Every packet type is a 4-byte word: the type, then three zero bytes. The
+transcript hash `h` runs alongside the chaining key and is only the AEADs'
+associated data: `h1 = H(h0 | S)`, `h2 = H(h1 | e_c | ek_e)` (the init's
+timestamp is sealed with associated data `h2`), `h3 = H(h2 | sealed
+timestamp)`, `h4 = H(h3 | e_s | ct_e)` (the response's empty message, with
+`h4`). Neither static key is sent (both are known from the bootstrap), so
+the pattern is closer to Noise KKpsk with a hybrid ephemeral KEM than to IK.
+The client checks the response by its AEAD; the response's mac1 is for
+symmetry and is not checked. Data counters are 63 bits (`le64` drops bit 63
+of the nonce, and pylond refuses a counter with it set).
+
 A fresh ML-KEM-768 key per handshake gives each session key post-quantum
 forward secrecy. `pylond` answers only an init with a valid mac1 and a
 timestamp newer than the last accepted one; anything else gets no reply.
 
-Under load (more than 8 handshakes answered in the current second;
+Under load (8 or more mac1-valid inits taken up for an answer in the
+current second, including ones that then fail;
 `--test-busy` keeps a daemon there for tests), an init with a valid mac1
 but no valid mac2 for its source gets a cookie reply instead, before any
 asymmetric work:
@@ -1625,3 +1637,62 @@ Implementation findings in the phase-0 code, fixed with this revision:
   real sshd's byte stream (bit flips, deletions, insertions, in the
   cleartext handshake and in encrypted traffic) and requires every run to
   end in a clean refusal or the exact expected output.
+
+Red-team review of the phase-0 code (attack rounds per surface, each
+finding checked by a separate reviewer; every fix has a test that fails
+without it):
+
+- **I9** A host's channel data sent before it answered pty-req, shell,
+  exec or the sftp subsystem was written raw to standard output, which in
+  app mode is the core's frame channel: a host could send Symbolon agent
+  requests, link notes, a kept session id or "ready" as the core. A
+  channel now keeps what it receives from the moment it opens, and only
+  the program decides where it goes (framed in app mode). `--app` takes
+  no COMMAND. (`tests/evil_server.py`, `tests/frames_check.py`.)
+- **I10** The app built its key-refusal card (with `pylon authorize`
+  commands to copy) from standard error, where a host's banner and error
+  output also arrive. The core now reports a refusal as frame 11 and the
+  app reads it from there only; banner lines and a capturing channel's
+  error output are each marked as the host's; method names the server
+  gives are shown only when they are known ones.
+- **I11** The emulator restored a cursor saved before the screen shrank
+  outside it (an out-of-range index aborted the emulator or pylond);
+  overlong UTF-8 decoded to control characters stored in cells; REP
+  repeated up to 65535 times. Cursors are kept inside the screen,
+  overlong forms and C1 controls are U+FFFD, REP is bounded by a line.
+- **I12** The soft keyboard's commits went to the host as typed, so a
+  paste from the keyboard's clipboard ran its carriage returns at once:
+  such commits are now pastes (confirmed, bracketed). The confirmation
+  shows all of the text; a copy holds neither hidden (SGR 8) text nor
+  control or bidi characters.
+- **I13** A session daemon handed every later `pylond serve` of the user
+  to itself, so a daemon of an older release, an unverified build or one
+  allowed to run unconfined served clients that had checked and pushed
+  another build. Its sockets are now named by a digest of the build's
+  hash, its choices and the address (`core/rundir.resid`).
+- **I14** pylond wrote a forward's data with a blocking send: one socket
+  that stopped reading froze every session (and data it failed to write
+  was acknowledged). Writes are now non-blocking, bounded by the window,
+  acknowledged only when queued; a peer opens at most 256 streams.
+- **I15** Smaller ones: a repeated FIN at offset 2^63-1 overflowed;
+  negative transfer offsets aborted the file helper; any datagram with a
+  peer's index kept the daemon alive; a late or raced copy of a packet
+  moved the session's address; IGNORE was let through during the first
+  key exchange under `--allow-no-strict`; pin and CA lines could be
+  injected through a host name with a line break, and `host.` was an
+  unpinned alias of `host`; SSHFP was used through a jump host (which
+  resolves the name itself); a command whose few lines the core reads
+  (uname, the pylond push, authorize) could fill memory; a download could
+  be written through a symbolic link that appeared after the check
+  (`create_new`); `pylon put` replaced remote files without `--force`;
+  pins and CAs are written 0600; the app keeps a bounded tail of error
+  text and passes Symbolon only the agent requests the core makes.
+- **I16** Memory: the app's SFTP upload loop called back into the
+  session loop, so the compiler gave it no loop region and every upload's
+  garbage lived for the session (a 60 MB upload peaked at 2.4 GB; now
+  49 MB).
+- Open: pylond's file helper follows symbolic links inside $HOME (needs
+  no-follow opens from Resid); ~/.config/pylon and pin_history are made
+  with the umask's modes (Resid has no private create_dir or append);
+  pylond's OPEN connects block its loop for up to 30 s; the bootstrap is
+  not bound to the SSH exchange hash (9.7).
