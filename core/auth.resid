@@ -22,9 +22,11 @@ pub Int msg_userauth_success() { return 52; }
 pub Int msg_userauth_banner() { return 53; }
 pub Int msg_userauth_pk_ok() { return 60; }
 
-pub type Authed = { Conn c; Bool ok; Str why; };
+// refused: the server accepted none of the keys offered, and why is the
+// core's own account of it (refused_help), never text from the server.
+pub type Authed = { Conn c; Bool ok; Str why; Bool refused; };
 
-Authed auth_fail(Conn c, Str why) { return Authed {.c = c, .ok = false, .why = why}; }
+Authed auth_fail(Conn c, Str why) { return Authed {.c = c, .ok = false, .why = why, .refused = false}; }
 
 // The signature algorithm to use with a key: for RSA the strongest the
 // server lists in server-sig-algs (rsa-sha2-256 when it lists none);
@@ -131,7 +133,7 @@ Str safe_acc(List(Int) b, Int i, Str acc) {
 
 @requires(network, declassify, clock(readonly))
 Authed try_keys(Conn c, Int agent, Str user, List(Offer) os, Int i, Tried t, Str host, Int port) {
-    if (i >= os.len()) { return auth_fail(c, refused_help(user, host, port, t)); }
+    if (i >= os.len()) { return Authed {.c = c, .ok = false, .why = refused_help(user, host, port, t), .refused = true}; }
     Offer o = os[i];
     Tried t1 = Tried {.keys = if (o.cert) { t.keys } else { t.keys.concat([o.shown]) }, .certs = if (o.cert) { t.certs.concat([o.shown]) } else { t.certs },
         .cas = if (o.cert && !t.cas.contains(o.ca)) { t.cas.concat([o.ca]) } else { t.cas }, .skipped = t.skipped, .methods = t.methods, .seen = t.seen};
@@ -140,7 +142,7 @@ Authed try_keys(Conn c, Int agent, Str user, List(Offer) os, Int i, Tried t, Str
     Conn c1 = send_packet(c, request_body(c, user, o.alg, o.blob, false));
     Pkt r = auth_reply(c1);
     if (!conn_ok(r.c)) { return auth_fail(r.c, r.c.err); }
-    if (r.p[0] == msg_userauth_success()) { return Authed {.c = r.c, .ok = true, .why = ""}; }
+    if (r.p[0] == msg_userauth_success()) { return Authed {.c = r.c, .ok = true, .why = "", .refused = false}; }
     if (r.p[0] != msg_userauth_pk_ok()) { return try_keys(r.c, agent, user, os, i + 1, with_methods(t1, r.p), host, port); }
     List(Int) body = request_body(r.c, user, o.alg, o.blob, true);
     List(Int) to_sign = sstring(r.c.sid).concat(body);
@@ -157,7 +159,7 @@ Authed try_keys(Conn c, Int agent, Str user, List(Offer) os, Int i, Tried t, Str
     Conn c2 = send_packet(r.c, body.concat(sstring(sig)));
     Pkt r2 = auth_reply(c2);
     if (!conn_ok(r2.c)) { return auth_fail(r2.c, r2.c.err); }
-    if (r2.p[0] == msg_userauth_success()) { return Authed {.c = r2.c, .ok = true, .why = ""}; }
+    if (r2.p[0] == msg_userauth_success()) { return Authed {.c = r2.c, .ok = true, .why = "", .refused = false}; }
     return try_keys(r2.c, agent, user, os, i + 1, with_methods(t1, r2.p), host, port);
 }
 
@@ -193,10 +195,17 @@ Str indented(List(Str) ls, Int i, Str acc) {
     return indented(ls, i + 1, acc + "\n  " + ls[i]);
 }
 
+// The methods other than x, by name when they are the ones RFC 4252 and
+// common servers define; any other name the server chose is counted, not
+// shown, so the refusal (frame 11 in the app) carries no word of the
+// server's choosing.
 List(Str) without(List(Str) xs, Str x, Int i, List(Str) acc) {
     if (i >= xs.len()) { return acc; }
-    return without(xs, x, i + 1, if (xs[i] == x) { acc } else { acc.concat([display_text(bytes_of(xs[i]))]) });
+    Str n = if (known_method(xs[i])) { xs[i] } else { "another method" };
+    return without(xs, x, i + 1, if (xs[i] == x || acc.contains(n)) { acc } else { acc.concat([n]) });
 }
+
+Bool known_method(Str m) { return m == "password" || m == "keyboard-interactive" || m == "hostbased" || m == "none" || m == "gssapi-with-mic" || m == "gssapi-keyex" || m == "publickey"; }
 
 // What the server said it accepts, when that tells the principal
 // something: keys switched off, or other methods (Pylon uses only keys).
@@ -239,7 +248,7 @@ Pkt auth_reply(Conn c) {
     if (!conn_ok(k.c)) { return k; }
     if (k.p[0] == msg_userauth_banner()) {
         Got msg = rd_str(rd_at(k.p, 1));
-        eprintln("[banner from host] " + display_text(msg.v));
+        eprintln("[banner from host] " + display_lines("[banner from host] ", msg.v));
         return auth_reply(k.c);
     }
     return k;

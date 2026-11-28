@@ -1,0 +1,27 @@
+// Pins and CA patterns (core/known.resid): names that cannot write another
+// host's line, and one spelling per host.
+
+import "crypto.resid";
+import "../core/known.resid";
+
+test "a host with a line break, a space or a leading dash is no host" {
+    expect(host_ok("a\nvictim.com")).toBe(false);
+    expect(host_ok("a victim.com")).toBe(false);
+    expect(host_ok("a\rvictim.com")).toBe(false);
+    expect(host_ok("-oProxyCommand=x")).toBe(false);
+    expect(host_ok("")).toBe(false);
+    expect(host_ok("Build-01.example.org")).toBe(true);
+    expect(host_ok("10.0.8.21")).toBe(true);
+    expect(host_ok("fe80::1")).toBe(true);
+    expect(host_ok("nas.lan:22")).toBe(true);
+}
+
+test "a trailing dot is the same host" {
+    expect(host_token("Nas.Lan.", 22)).toEqual("nas.lan:22");
+    expect(host_token("nas.lan", 2222)).toEqual("nas.lan:2222");
+}
+
+
+test "an IPv6 address with its zone is a host" {
+    expect(host_ok("fe80::1%wlan0")).toBe(true);
+}

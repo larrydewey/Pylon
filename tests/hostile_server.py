@@ -13,6 +13,8 @@ Scenarios:
     long-banner     a pre-version line longer than 255 bytes
     ssh1            an SSH-1.5 version line
     bad-padding     a KEXINIT whose padding length exceeds the packet
+    ignore-in-kex   KEXINIT without strict kex, then an IGNORE where the
+                    key exchange reply belongs (Terrapin's insertion)
 """
 import os
 import socket
@@ -62,6 +64,8 @@ def serve(port, scenario):
         c.sendall(packet(kexinit(False)))
     elif scenario == "ignore-first":
         c.sendall(packet(bytes([2]) + sstr(b"injected")) + packet(kexinit(True)))
+    elif scenario == "ignore-in-kex":
+        c.sendall(packet(kexinit(False)) + packet(bytes([2]) + sstr(b"injected")))
     elif scenario == "huge-length":
         c.sendall(struct.pack(">I", 10_000_000) + b"\x04" * 64)
     elif scenario == "bad-padding":

@@ -75,7 +75,12 @@ pub Chan open_session(Conn c0) {
     if (!rd_ok(maxp.r) || ours.v != 0 || maxp.v < 1) { return no_chan(k.c, "malformed channel open confirmation"); }
     // Never more than 32 KiB per packet, whatever the server allows.
     Int rmax = if (maxp.v > our_max_packet()) { our_max_packet() } else { maxp.v };
-    return Chan {.c = k.c, .remote = theirs.v, .window = our_window(), .wmax = our_window(), .rwin = win.v, .rmax = rmax, .status = -1, .closed = false, .raw = false, .capture = false, .inbox = [], .taken = 0, .err = ""};
+    // Capturing from the start: what the server sends before a request's
+    // reply is kept, never written out, until the program decides where
+    // the channel's data goes (printing, or framed in app mode). Written
+    // straight to standard output it would be read as the core's own
+    // output, and in app mode as the core's frames.
+    return Chan {.c = k.c, .remote = theirs.v, .window = our_window(), .wmax = our_window(), .rwin = win.v, .rmax = rmax, .status = -1, .closed = false, .raw = false, .capture = true, .inbox = [], .taken = 0, .err = ""};
 }
 
 // A channel request that wants a reply; other channel traffic that
@@ -93,7 +98,11 @@ Chan request_wait(Chan ch, Str kind) {
     if (!conn_ok(k.c)) { return chan_err(ch, k.c, k.c.err); }
     if (k.p[0] == msg_channel_success()) { return with_conn(ch, k.c); }
     if (k.p[0] == msg_channel_failure()) { return chan_err(ch, k.c, "the server refused the " + kind + " request"); }
-    return request_wait(handle(ch, k), kind);
+    Chan h = handle(ch, k);
+    // A reply is due, not a stream: more than a window of data before it
+    // is a server trying to fill memory.
+    if (kept_len(h) > our_window()) { return chan_err(h, h.c, "the server sent too much before answering the " + kind + " request"); }
+    return request_wait(h, kind);
 }
 
 @requires(network, declassify, clock(readonly))
@@ -107,7 +116,15 @@ pub Chan shell(Chan ch, Str term, Int cols, Int rows) {
     Chan p = request(ch, "pty-req", pty);
     if (!chan_ok(p)) { return p; }
     Chan s = request(p, "shell", []);
-    return Chan {.c = s.c, .remote = s.remote, .window = s.window, .wmax = s.wmax, .rwin = s.rwin, .rmax = s.rmax, .status = s.status, .closed = s.closed, .raw = true, .capture = false, .inbox = [], .taken = 0, .err = s.err};
+    return Chan {.c = s.c, .remote = s.remote, .window = s.window, .wmax = s.wmax, .rwin = s.rwin, .rmax = s.rmax, .status = s.status, .closed = s.closed, .raw = true, .capture = s.capture, .inbox = s.inbox, .taken = s.taken, .err = s.err};
+}
+
+// The channel's data from here on written to standard output as it
+// arrives (a terminal's, or a command's on the CLI), starting with what
+// was kept before. Never in app mode, where standard output is frames.
+pub Chan printing(Chan ch) {
+    _ = if (kept_len(ch) > 0) { print_bytes(kept(ch)) } else { true };
+    return Chan {.c = ch.c, .remote = ch.remote, .window = ch.window, .wmax = ch.wmax, .rwin = ch.rwin, .rmax = ch.rmax, .status = ch.status, .closed = ch.closed, .raw = ch.raw, .capture = false, .inbox = [], .taken = 0, .err = ch.err};
 }
 
 @requires(network, declassify, clock(readonly))
@@ -193,7 +210,7 @@ Chan handle(Chan ch, Pkt k) {
         if (ch.capture) {
             // Program data on stdout is kept; stderr is shown, escaped.
             Bool add = t == msg_channel_data();
-            _ = if (add) { true } else { err_text(bytes_int(k.d)) };
+            _ = if (add) { true } else { host_err_text(bytes_int(k.d)) };
             Chan kept = Chan {.c = k.c, .remote = ch.remote, .window = ch.window - n, .wmax = ch.wmax, .rwin = ch.rwin, .rmax = ch.rmax, .status = ch.status, .closed = ch.closed, .raw = ch.raw, .capture = true,
                 .inbox = if (add) { inbox_with(ch, k.d) } else { ch.inbox }, .taken = if (add) { 0 } else { ch.taken }, .err = ch.err};
             return adjust(kept);
@@ -223,12 +240,32 @@ Chan handle(Chan ch, Pkt k) {
     return with_conn(ch, k.c);
 }
 
+// A capturing channel's error output (the app's sessions and files, the
+// authorize script): escaped, every line marked as the host's, so none
+// passes for the core's own message on standard error.
+Bool host_err_text(List(Int) b) {
+    List(Int) e = if (b.len() > 0 && b[b.len() - 1] == 10) { b[0..b.len() - 1] } else { b };
+    eprintln("[host] " + display_lines("[host] ", e));
+    return true;
+}
+
 // Phase 0 has only line output for escaped stderr: one trailing newline
 // is folded into eprintln's.
 Bool err_text(List(Int) b) {
     List(Int) e = if (b.len() > 0 && b[b.len() - 1] == 10) { b[0..b.len() - 1] } else { b };
     eprintln(display_text(e));
     return true;
+}
+
+// A capturing channel's output kept until the server closes it, at most
+// `max` bytes: a command whose few lines are all the program reads (uname,
+// the pylond push, the authorize script). The window is refilled as data
+// arrives, so without the bound a host could fill memory.
+@requires(network, declassify, clock(readonly))
+pub Chan pump_kept(Chan ch, Int max) {
+    if (!chan_ok(ch) || ch.closed) { return ch; }
+    if (kept_len(ch) > max) { return chan_err(ch, ch.c, "the host sent more than " + f"{max}" + " bytes where a few lines were due"); }
+    return pump_kept(step(ch), max);
 }
 
 // Copy the channel's output until the server closes it.

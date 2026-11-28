@@ -83,7 +83,7 @@ Int usage() {
     eprintln("       pylon [-p PORT] -N [-L [127.0.0.1:]PORT:HOST:HOSTPORT] [-D [127.0.0.1:]PORT]");
     eprintln("                       [-R [localhost:]RPORT:HOST:HOSTPORT] ... USER@HOST");
     eprintln("       pylon get [-p PORT] [--force] USER@HOST:REMOTE LOCAL");
-    eprintln("       pylon put [-p PORT] LOCAL USER@HOST:REMOTE");
+    eprintln("       pylon put [-p PORT] [--force] LOCAL USER@HOST:REMOTE");
     eprintln("       pylon sftp [-p PORT] USER@HOST[:DIR]   browse, move and copy files (help inside lists the commands)");
     eprintln("       pylon get/put --pylond DIR [--resume] ...   over the Pylon protocol, resumable");
     eprintln("       pylon --pylond DIR [-N -L/-D/-R ...] USER@HOST   a terminal or forwards over the");
@@ -135,6 +135,7 @@ Int cmd_pin(Opts o, Int via) {
     if (str_len(x.err) > 0) { eprintln("pylon: " + x.err); return 2; }
     if (payload_only && str_len(x.host) == 0) { eprintln("pylon: give HOST and its fingerprint, or a " + payload_tag() + " payload"); return usage(); }
     Str host = if (payload_only) { x.host } else { split_host(o.rest[0]).host };
+    if (!host_ok(host)) { eprintln("pylon: not a host name or address: " + display_text(bytes_of(host))); return 2; }
     if (str_len(x.host) > 0 && x.host != str_to_lower(host)) { eprintln("pylon: NOT pinned. That payload is for " + x.host + ", not " + host); return 1; }
     // A payload without a port is for port 22.
     Int xport = if (x.port > 0) { x.port } else { 22 };
@@ -198,6 +199,7 @@ Int cmd_run(Opts o, Int via) {
     Bool interactive = o.rest.len() == 1 && !o.no_cmd;
     if (o.no_cmd && o.fwds.len() == 0) { eprintln("pylon: -N needs at least one -L, -D or -R"); return 2; }
     Bool app = has_flag(o.pflags, "app");
+    if (app && !interactive && !o.no_cmd) { eprintln("pylon: --app runs a shell, not a COMMAND"); return 2; }
     if (interactive && !app && !has_flag(o.pflags, "sessions") && !resid_term_is_tty(0)) { eprintln("pylon: an interactive shell needs a terminal; give a COMMAND to run instead"); return 2; }
     List(Str) uh = str_split(o.rest[0], "@");
     HostRest hr = split_host(if (uh.len() == 2) { uh[1] } else { "" });
@@ -206,16 +208,26 @@ Int cmd_run(Opts o, Int via) {
     Str host = hr.host;
     Str command = if (interactive) { "" } else { str_join(o.rest[1..o.rest.len()], " ") };
     Authed a = login(user, host, o, via);
-    if (!a.ok) { eprintln("pylon: " + a.why); return 1; }
+    if (!a.ok) { return login_failed(a, o); }
     if (str_len(o.pylond) > 0 && !o.no_cmd && !interactive) { _ = disconnect(a.c, "done"); eprintln("pylon: --pylond runs a terminal or -N forwards, not a COMMAND"); return 2; }
     if (str_len(o.pylond) > 0) { return run_pylon(a.c, host, fs, o.pylond, interactive, !o.no_obfuscate, o.pflags, via < 0); }
     if (o.no_cmd) { return run_forwards(a.c, fs); }
     Chan ch = open_session(a.c);
     if (str_len(ch.err) > 0) { eprintln("pylon: " + ch.err); return 1; }
-    Chan done = if (interactive) { run_shell(ch, if (app) { "xterm-256color" } else { environment.get("TERM") }, !o.no_obfuscate, app) } else { pump(exec(ch, command)) };
+    Chan done = if (interactive) { run_shell(ch, if (app) { "xterm-256color" } else { environment.get("TERM") }, !o.no_obfuscate, app) } else { pump(printing(exec(ch, command))) };
     if (str_len(done.err) > 0) { eprintln("pylon: " + done.err); return 1; }
     _ = disconnect(done.c, "done");
     return if (done.status >= 0 && done.status < 256) { done.status } else { 255 };
+}
+
+// A login that failed: why, on standard error; in app mode a refusal of
+// the keys also as frame 11, the only form of it the app acts on (it
+// offers the commands that let a key in), since standard error also
+// carries text from the server.
+Int login_failed(Authed a, Opts o) {
+    eprintln("pylon: " + a.why);
+    _ = if (a.refused && has_flag(o.pflags, "app")) { print_bytes(app_frame(11, bytes_of(a.why))) } else { true };
+    return 1;
 }
 
 // Connect, verify the host under its pins, and authenticate through the
@@ -223,18 +235,22 @@ Int cmd_run(Opts o, Int via) {
 // failure (the connection is closed then).
 @requires(network, filesystem, environment, declassify, clock(readonly))
 Authed login(Str user, Str host, Opts o, Int via) {
+    if (!host_ok(host)) { return Authed {.c = conn_new(-1), .ok = false, .why = "not a host name or address: " + display_text(bytes_of(host)), .refused = false}; }
     List(List(Int)) pinned = pinned_for(host_token(host, o.port));
     Int agent = agent_connect();
     Conn none = conn_new(-1);
-    if (agent == -1) { return Authed {.c = none, .ok = false, .why = "no agent (set SSH_AUTH_SOCK to Symbolon's agent)"}; }
+    if (agent == -1) { return Authed {.c = none, .ok = false, .why = "no agent (set SSH_AUTH_SOCK to Symbolon's agent)", .refused = false}; }
     List(Ident) ids = agent_ids(agent);
     // In the Android app an unreachable Symbolon also answers with nothing.
     Str nokeys = if (environment.get("PYLON_AGENT") == "app") { "Symbolon offered no keys: it holds none, or Pylon cannot reach it (Pylon must be installed after Symbolon)" } else { "the agent holds no keys" };
-    if (ids.len() == 0) { return Authed {.c = none, .ok = false, .why = nokeys}; }
+    if (ids.len() == 0) { return Authed {.c = none, .ok = false, .why = nokeys, .refused = false}; }
     // A host with no pin: what DNSSEC-validated SSHFP records say (SPEC 6.1.2).
-    Verdict dv = if (pinned.len() == 0) { dns_for(host) } else { no_dns() };
+    // SSHFP only where the name is resolved here: through a jump host the
+    // jump host resolves it (perhaps by a split horizon), so records
+    // validated in public DNS say nothing of where it connects.
+    Verdict dv = if (pinned.len() == 0 && via < 0) { dns_for(host) } else { no_dns() };
     Conn c0 = if (via >= 0) { piped(via) } else { dial(host, o.port) };
-    if (!conn_ok(c0)) { return Authed {.c = c0, .ok = false, .why = c0.err}; }
+    if (!conn_ok(c0)) { return Authed {.c = c0, .ok = false, .why = c0.err, .refused = false}; }
     // Test hooks: rekey sooner than SPEC 5's limits (never later).
     Conn c = rekey_limits(c0, env_int("PYLON_TEST_SSH_REKEY_BYTES"), env_int("PYLON_TEST_SSH_REKEY_PACKETS"), env_int("PYLON_TEST_SSH_REKEY_SECS"));
     Handshake h = handshake(c, Trust {.pinned = pinned, .probe = false, .cas = cas_for(host), .name = host, .now = clock.now_sec(), .dns = dv}, o.no_strict);
@@ -245,7 +261,7 @@ Authed login(Str user, Str host, Opts o, Int via) {
         Bool sshfp_bad = str_contains(h.c.err, "DOES NOT MATCH THE HOST'S DNSSEC-SIGNED SSHFP");
         _ = if (changed) { history("refused", token, h.fingerprint, "a key other than the pinned one") } else { true };
         _ = if (sshfp_bad) { history("refused", token, h.fingerprint, "a key its DNSSEC-signed SSHFP records do not name") } else { true };
-        return Authed {.c = h.c, .ok = false, .why = if (changed) { h.c.err + pin_details(pins_for(token), 0, "") } else { h.c.err }};
+        return Authed {.c = h.c, .ok = false, .why = if (changed) { h.c.err + pin_details(pins_for(token), 0, "") } else { h.c.err }, .refused = false};
     }
     _ = if (!h.c.strict) { eprintln_true(no_strict_warning(host)) } else { true };
     // Accepted through SSHFP: pin it, so that later changes follow 6.2.
@@ -309,12 +325,12 @@ Int cmd_authorize(Opts o, Int via) {
     List(KeyLine) ks = if (named.len() > 0) { named } else { agent_lines() };
     if (ks.len() == 0) { eprintln("pylon: no key to add (the agent holds none Pylon can read; give KEY-LINEs)"); return 1; }
     Authed a = login(user, hr.host, o, via);
-    if (!a.ok) { eprintln("pylon: " + a.why); return 1; }
+    if (!a.ok) { return login_failed(a, o); }
     Chan ch = open_session(a.c);
     if (str_len(ch.err) > 0) { eprintln("pylon: " + ch.err); return 1; }
     // The script goes to sh on standard input: no quoting layer between.
     Chan run = send_eof(send_data(capturing(exec(ch, "sh")), bytes_of(authorize_script(ks, ca, user))));
-    Chan done = pump(run);
+    Chan done = pump_kept(run, 1048576);
     if (str_len(done.err) > 0) { eprintln("pylon: " + done.err); return 1; }
     _ = disconnect(done.c, "done");
     List(Str) rep = report_of(kept(done));
@@ -441,18 +457,20 @@ Int cmd_get(Opts o, Int via) {
     if (filesystem.exists(local) && !o.force && !resume) { eprintln("pylon: " + local + " exists; not replaced (use --force to replace it" + (if (str_len(o.pylond) > 0) { ", or --resume to continue it" } else { "" }) + ")"); return 1; }
     if (filesystem.is_dir(local)) { eprintln("pylon: " + local + " is a directory"); return 1; }
     Authed a = login(r.user, r.host, o, via);
-    if (!a.ok) { eprintln("pylon: " + a.why); return 1; }
+    if (!a.ok) { return login_failed(a, o); }
     if (str_len(o.pylond) > 0) { return pylon_transfer(a.c, r, local, 0, resume && filesystem.exists(local), o, via < 0); }
     Sftp s = sftp_start(open_session(a.c));
     if (str_len(s.err) > 0) { eprintln("pylon: " + s.err); return 1; }
-    Copied c = get_file(s, r.path, local);
+    Copied c = get_file(s, r.path, local, o.force);
     if (str_len(c.s.err) > 0) { eprintln("pylon: " + c.s.err); return 1; }
     _ = disconnect(c.s.ch.c, "done");
     eprintln("pylon: " + f"{c.bytes}" + " bytes to " + local);
     return 0;
 }
 
-// pylon put [-p PORT] LOCAL USER@HOST:REMOTE
+// pylon put [-p PORT] [--force] LOCAL USER@HOST:REMOTE: a remote file is
+// replaced only with --force, as a local one is by get (the app and the
+// SFTP shell never replace one without being told to either).
 @requires(network, filesystem, environment, declassify, clock)
 Int cmd_put(Opts o, Int via) {
     if (o.rest.len() != 2) { return usage(); }
@@ -463,13 +481,13 @@ Int cmd_put(Opts o, Int via) {
     Bool resume = has_flag(o.pflags, "resume");
     if (resume && str_len(o.pylond) == 0) { eprintln("pylon: --resume needs --pylond (SFTP transfers start over)"); return 2; }
     Authed a = login(r.user, r.host, o, via);
-    if (!a.ok) { eprintln("pylon: " + a.why); return 1; }
+    if (!a.ok) { return login_failed(a, o); }
     if (str_len(o.pylond) > 0) { return pylon_transfer(a.c, r, local, 1, resume, o, via < 0); }
     Sftp s = sftp_start(open_session(a.c));
     if (str_len(s.err) > 0) { eprintln("pylon: " + s.err); return 1; }
     // Read in pieces as it is sent (the Pylon protocol reads it itself).
-    Copied c = put_local(s, local, bytes_of(r.path), true);
-    if (str_len(c.s.err) > 0) { eprintln("pylon: " + c.s.err); return 1; }
+    Copied c = put_local(s, local, bytes_of(r.path), o.force);
+    if (str_len(c.s.err) > 0) { eprintln("pylon: " + c.s.err + (if (o.force) { "" } else { " (an existing file is replaced only with --force)" })); return 1; }
     _ = disconnect(c.s.ch.c, "done");
     eprintln("pylon: " + f"{c.bytes}" + " bytes to " + r.host + ":" + display_text(bytes_of(r.path)));
     return 0;
@@ -488,7 +506,7 @@ Int cmd_sftp(Opts o, Int via) {
     Bool has_dir = str_len(hr.rest) > 0;
     if (uh.len() != 2 || str_len(uh[0]) == 0 || str_len(hr.host) == 0 || (has_dir && !str_starts_with(hr.rest, ":"))) { eprintln("pylon: give the server as USER@HOST or USER@HOST:DIR"); return 2; }
     Authed a = login(uh[0], hr.host, o, via);
-    if (!a.ok) { eprintln("pylon: " + a.why); return 1; }
+    if (!a.ok) { return login_failed(a, o); }
     Sftp s = sftp_start(open_session(a.c));
     if (str_len(s.err) > 0) { eprintln("pylon: " + s.err); return 1; }
     if (app) { return sftp_app(s); }
@@ -705,7 +723,7 @@ Chan run_shell(Chan ch, Str term0, Bool obfuscate, Bool app) {
     Chan s = shell(ch, term, cols, rows);
     if (!chan_ok(s)) { return s; }
     _ = if (app) { print_bytes(app_frame(4, [])) } else { resid_term_raw() };
-    Chan done = interact(if (app) { capturing(s) } else { s }, cols, rows, false, keys_new(obfuscate), App {.on = app, .buf = []});
+    Chan done = interact(if (app) { capturing(s) } else { printing(s) }, cols, rows, false, keys_new(obfuscate), App {.on = app, .buf = []});
     _ = if (app) { false } else { resid_term_restore() };
     return done;
 }

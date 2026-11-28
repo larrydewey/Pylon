@@ -452,7 +452,7 @@ Fsh cmd_get(Fsh x, List(List(Int)) a0) {
     if (filesystem.is_dir(lp0) && str_len(local_name(base_name(rp))) == 0) { eprintln("get: name the local file (get REMOTE LOCAL)"); return x; }
     if (filesystem.is_dir(lp)) { eprintln("get: " + lp + " is a directory"); return x; }
     if (filesystem.exists(lp) && !f.on) { eprintln("get: " + lp + " exists; not replaced (get -f replaces it)"); return x; }
-    Copied c = fetch(x.s, rp, lp, false);
+    Copied c = fetch_to(x.s, rp, lp, false, f.on);
     _ = if (sftp_good(c.s)) { println(f"{c.bytes}" + " bytes to " + lp) } else { true };
     return reported(x, c.s);
 }
@@ -681,7 +681,12 @@ Int serve_app(Sftp s, List(Int) buf) {
     Bool one = a.len() >= 1 && a[0].len() > 0;
     Bool two = one && a.len() >= 2 && a[1].len() > 0;
     if (!one || ((op == 5 || op == 6 || op == 10) && !two)) { _ = refuse("a malformed request"); return serve_app(s, m.buf); }
-    if (op == 8) { return serve_put(s, a[0], a.len() >= 2 && a[1].len() == 1 && a[1][0] == 1, m.buf); }
+    if (op == 8) {
+        Put e = serve_put(s, a[0], a.len() >= 2 && a[1].len() == 1 && a[1][0] == 1, m.buf);
+        if (e.eof) { _ = disconnect(upload_session(e.u).ch.c, "done"); return 0; }
+        Copied c = upload_end(e.u);
+        return serve_app(answered(c.s, u64_be(c.bytes)), e.buf);
+    }
     return serve_app(serve_op(s, op, a), m.buf);
 }
 
@@ -706,8 +711,15 @@ Sftp serve_op(Sftp s, Int op, List(List(Int)) a) {
 // PUT: the file arrives as frames of type 9, an empty one ending it.
 // After a refusal the rest of its frames are skipped (serve_app drops
 // them); the app sends them all regardless.
+// An upload when its frames have ended (eof: standard input ended first),
+// and what was read past them. A loop of its own that returns to
+// serve_app: one that called serve_app at its end was never a loop the
+// compiler gives a region, and kept every frame's garbage for the whole
+// session (some 40 bytes per byte uploaded).
+type Put = { Upload u; List(Int) buf; Bool eof; };
+
 @requires(network, declassify, filesystem, clock(readonly))
-Int serve_put(Sftp s, List(Int) path, Bool replace, List(Int) buf) {
+Put serve_put(Sftp s, List(Int) path, Bool replace, List(Int) buf) {
     Stat st = stat_path(s, path, true);
     Bool taken = sftp_good(st.s) && st.found && (!replace || st.a.kind != 0);
     Str why = if (st.a.kind == 0) { shown(path) + " already exists; not replaced" } else { shown(path) + " exists and is not a file" };
@@ -716,11 +728,10 @@ Int serve_put(Sftp s, List(Int) path, Bool replace, List(Int) buf) {
 }
 
 @requires(network, declassify, filesystem, clock(readonly))
-Int put_frames(Upload u, List(Int) buf) {
+Put put_frames(Upload u, List(Int) buf) {
     AppMsg m = next_in(buf);
-    if (m.eof) { _ = disconnect(upload_session(u).ch.c, "done"); return 0; }
+    if (m.eof) { return Put {.u = u, .buf = [], .eof = true}; }
     if (m.t != 9) { return put_frames(u, m.buf); }
     if (m.p.len() > 0) { return put_frames(upload_more(u, m.p), m.buf); }
-    Copied c = upload_end(u);
-    return serve_app(answered(c.s, u64_be(c.bytes)), m.buf);
+    return Put {.u = u, .buf = m.buf, .eof = false};
 }

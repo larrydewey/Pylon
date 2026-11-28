@@ -424,13 +424,16 @@ pub type Proof = { Int kind; Str why; };
 Proof no_proof(Str why) { return Proof {.kind = 0, .why = why}; }
 
 // The NSEC and NSEC3 records of `auth` that verify under the zone keys
-// (at most 8 are looked at; a proof needs no more than 3).
-List(RR) checked_typed(List(RR) auth, Int t, List(Key) keys, List(Int) zone, Int now, Int i, List(RR) acc) {
-    if (i >= auth.len() || i >= 64 || acc.len() >= 8) { return acc; }
+// (at most 8 are checked, verified or not, so a response full of records
+// that fail costs at most 8 checks; a proof needs no more than 3).
+List(RR) checked_typed(List(RR) auth, Int t, List(Key) keys, List(Int) zone, Int now, Int i, List(RR) acc) { return checked_n(auth, t, keys, zone, now, i, 0, acc); }
+
+List(RR) checked_n(List(RR) auth, Int t, List(Key) keys, List(Int) zone, Int now, Int i, Int tried, List(RR) acc) {
+    if (i >= auth.len() || i >= 64 || tried >= 8) { return acc; }
     RR r = auth[i];
-    Bool ok = r.rtype == t && r.class == 1 && name_under(r.name, zone)
-        && check_rrset(r.name, t, [r], rrs_of(auth, r.name, t_rrsig()), keys, zone, now).code == 0;
-    return checked_typed(auth, t, keys, zone, now, i + 1, if (ok) { acc.concat([r]) } else { acc });
+    Bool cand = r.rtype == t && r.class == 1 && name_under(r.name, zone);
+    Bool ok = cand && check_rrset(r.name, t, [r], rrs_of(auth, r.name, t_rrsig()), keys, zone, now).code == 0;
+    return checked_n(auth, t, keys, zone, now, i + 1, if (cand) { tried + 1 } else { tried }, if (ok) { acc.concat([r]) } else { acc });
 }
 
 // The proof in a negative response (authority section `auth`) for

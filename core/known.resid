@@ -26,7 +26,25 @@ pub Str pylon_home() {
     return environment.get("HOME") + "/.config/pylon";
 }
 
-pub Str host_token(Str host, Int port) { return str_to_lower(host) + ":" + f"{port}"; }
+// A host as pins name it: lower case, without the root's trailing dot
+// (so `host.` is never an unpinned spelling of `host`).
+pub Str host_token(Str host, Int port) { return str_to_lower(host_base(host)) + ":" + f"{port}"; }
+
+Str host_base(Str h) { return if (str_len(h) > 1 && str_ends_with(h, ".")) { str_slice(h, 0, str_len(h) - 1) } else { h }; }
+
+// A host name or address Pylon connects to and keeps pins for: letters,
+// digits and . - _ (and : and a zone's % for an IPv6 address), not
+// starting with a dash.
+// Pins and CA patterns are lines of text: a line break or space in a name
+// wrote another host's line.
+pub Bool host_ok(Str h) { return str_len(h) > 0 && str_len(h) <= 253 && !str_starts_with(h, "-") && name_chars(bytes_of(h), 0, true); }
+
+Bool name_chars(List(Int) b, Int i, Bool colon) {
+    if (i >= b.len()) { return true; }
+    Int c = b[i];
+    Bool ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 45 || c == 46 || c == 95 || (colon && (c == 58 || c == 37));
+    return ok && name_chars(b, i + 1, colon);
+}
 
 // The pinned key blobs for `token`.
 @requires(filesystem(readonly), environment)
@@ -76,6 +94,7 @@ Str field(List(Str) f, Str key, Int i) {
 // Pin `blob` for `token`, replacing any key pinned for it before.
 @requires(filesystem, environment, clock(readonly))
 pub Bool pin(Str token, List(Int) blob, Str by) {
+    if (!host_ok(token)) { return false; }
     Str dir = pylon_home();
     _ = filesystem.create_dir(dir);
     Str path = dir + "/known_hosts";
@@ -84,7 +103,9 @@ pub Bool pin(Str token, List(Int) blob, Str by) {
     Str day = today();
     Str line = token + " " + key_line(blob) + " pinned=" + day + " by=" + safe_word(by);
     Str kept = str_join(other_lines(old, token, 0, []), "\n");
-    Bool ok = filesystem.write_all(path, (if (str_len(kept) > 0) { kept + "\n" } else { "" }) + line + "\n");
+    // Owner-only (0600), and never through a symbolic link: which hosts
+    // the principal reaches is theirs to know.
+    Bool ok = filesystem.write_secret(path, bytes_u8(bytes_of((if (str_len(kept) > 0) { kept + "\n" } else { "" }) + line + "\n")));
     Str ev = if (before.len() == 0) { "pinned" } else { if (pin_has(before, blob, 0)) { "pinned-again" } else { "re-pinned" } };
     _ = history(ev, token, fingerprint(blob), if (ev == "re-pinned") { "replacing " + fingerprint(before[0].blob) } else { "" });
     return ok;
@@ -198,11 +219,18 @@ pub Str add_ca(Str pattern, Str line) {
     Option(PubKey) k = key_of_blob(blob);
     Bool good = match k { None => false, Some(x) => x.alg == f[0] };
     if (!good) { return "not a usable public key (ssh-ed25519, ecdsa-sha2-nistp256/384 or ssh-rsa of 2048 bits or more)"; }
-    Bool pat_ok = str_len(pattern) > 0 && str_len(pattern) < 256 && !str_contains(pattern, " ") && (pattern == "*" || !str_contains(str_slice(pattern, 1, str_len(pattern)), "*"));
+    Str base = if (str_starts_with(pattern, "*.")) { str_slice(pattern, 2, str_len(pattern)) } else { pattern };
+    Bool pat_ok = pattern == "*" || (str_len(pattern) < 256 && host_ok(base) && name_chars(bytes_of(base), 0, false));
     if (!pat_ok) { return "the pattern must be a host name, *.domain or *"; }
     Str dir = pylon_home();
     _ = filesystem.create_dir(dir);
-    Bool ok = filesystem.append_bytes(dir + "/host_cas", bytes_of(str_to_lower(pattern) + " " + f[0] + " " + f[1] + "\n"));
+    Str cas = dir + "/host_cas";
+    Str had0 = if (filesystem.exists(cas)) { filesystem.read_all(cas) } else { "" };
+    // A file there that reads as nothing (unreadable) is not rewritten:
+    // that would drop every CA trusted before.
+    if (filesystem.exists(cas) && str_len(had0) == 0 && filesystem.size(cas) != 0) { return "cannot read " + cas; }
+    Str had = if (str_len(had0) > 0 && !str_ends_with(had0, "\n")) { had0 + "\n" } else { had0 };
+    Bool ok = filesystem.write_secret(cas, bytes_u8(bytes_of(had + str_to_lower(pattern) + " " + f[0] + " " + base64_encode(blob) + "\n")));
     _ = history("ca-trusted", str_to_lower(pattern), fingerprint(blob), "");
     return if (ok) { "" } else { "cannot write " + dir + "/host_cas" };
 }

@@ -506,7 +506,11 @@ Pkt kex_packet(Conn c) {
     if (!conn_ok(k.c)) { return Pkt {.c = same(k.c), .p = k.p, .d = k.d}; }
     Int t = k.p[0];
     if (t == msg_disconnect()) { return pkt_err(k.c, disconnect_reason(k.p)); }
-    if (!k.c.strict && (t == msg_ignore() || t == msg_debug())) { return kex_packet(k.c); }
+    // Without strict kex, IGNORE and DEBUG are let through in a rekey only:
+    // in the first exchange they are what a Terrapin-style attacker inserts
+    // to shift the sequence numbers (and then delete EXT_INFO), and no
+    // real server sends them there.
+    if (!k.c.strict && k.c.sid.len() > 0 && (t == msg_ignore() || t == msg_debug())) { return kex_packet(k.c); }
     if (t != msg_kex_ecdh_reply() && t != msg_newkeys()) { return pkt_err(k.c, "unexpected message during key exchange"); }
     return k;
 }

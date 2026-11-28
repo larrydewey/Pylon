@@ -8,6 +8,7 @@ DIR is an empty remote directory. Prints one line per step; the interop
 test checks them.
 """
 import os
+import resource
 import struct
 import subprocess
 import sys
@@ -71,5 +72,11 @@ print('move', ok(req(5, d + b'/new2/up.bin', d + b'/moved.bin')[0]))
 print('move onto a file', ok(req(5, d + b'/new/up.bin', d + b'/moved.bin')[0]))
 print('remove tree', ok(req(4, d + b'/new2')[0]))
 print('list', ' '.join(names(req(1, d)[0])))
+# Uploads one after another in one session: the core's memory stays
+# flat (it once kept some 40 bytes per byte uploaded for the session).
+big = os.urandom(1 << 20)
+for i in range(24):
+    req(8, d + b'/big%d.bin' % i, b'\x00', data=big)
 p.stdin.close()
 print('exit', p.wait())
+print('peak MB', resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024)

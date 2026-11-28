@@ -131,14 +131,22 @@ Str ascii_acc(List(Int) b, Int i, Str acc) {
 // (escape sequences, other controls, non-ASCII that could hold bidi
 // overrides) is shown as \xHH. A host must not be able to drive the
 // principal's terminal through a message Pylon prints for it.
-pub Str display_text(List(Int) b) { return disp_acc(b, 0, ""); }
+// Printable ASCII and line feeds as they are; every other byte, and the
+// backslash itself (so an escape is never ambiguous), as \xHH. Built in
+// one buffer: joining a string per byte copied the text once per byte.
+pub Str display_text(List(Int) b) { return disp_acc(b, 0, StrBuf()); }
 
-Str disp_acc(List(Int) b, Int i, Str acc) {
-    if (i >= b.len()) { return acc; }
+Str disp_acc(List(Int) b, Int i, StrBuf acc) {
+    if (i >= b.len()) { return acc.finish(); }
     Int c = b[i];
-    Str s = if ((c >= 32 && c < 127) || c == 10) { str_from_code(c) } else { "\\x" + hex_encode([c]) };
-    return disp_acc(b, i + 1, acc + s);
+    Bool plain = (c >= 32 && c < 127 && c != 92) || c == 10;
+    return disp_acc(b, i + 1, if (plain) { acc.push_char(c) } else { acc.push("\\x" + hex_encode([c])) });
 }
+
+// Text from the other side shown over several lines: escaped as
+// display_text, every line starting with `prefix`, so no line of it can
+// pass for a line of Pylon's own (a refusal, a command to run).
+pub Str display_lines(Str prefix, List(Int) b) { return str_join(str_split(display_text(b), "\n"), "\n" + prefix); }
 
 pub Bool same_bytes(List(Int) a, List(Int) b) { return a.len() == b.len() && hex_encode(a) == hex_encode(b); }
 

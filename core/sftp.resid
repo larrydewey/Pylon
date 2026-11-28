@@ -763,10 +763,16 @@ Pull relay_take(Pull p, Int off, List(UInt(8)) v) {
 // `app` to standard output as frames of type 9 (the app writes them where
 // the principal chose).
 @requires(network, declassify, filesystem, clock(readonly))
-pub Copied get_file(Sftp s0, Str remote, Str local) { return fetch(s0, bytes_of(remote), local, false); }
+pub Copied get_file(Sftp s0, Str remote, Str local, Bool replace) { return fetch_to(s0, bytes_of(remote), local, false, replace); }
 
 @requires(network, declassify, filesystem, clock(readonly))
-pub Copied fetch(Sftp s0, List(Int) remote, Str local, Bool app) {
+pub Copied fetch(Sftp s0, List(Int) remote, Str local, Bool app) { return fetch_to(s0, remote, local, app, false); }
+
+// replace: LOCAL may exist and is emptied; otherwise it is created new
+// (O_EXCL, never through a symbolic link), so a file or link that
+// appeared after the caller looked is never written.
+@requires(network, declassify, filesystem, clock(readonly))
+pub Copied fetch_to(Sftp s0, List(Int) remote, Str local, Bool app, Bool replace) {
     Stat st = stat_path(s0, remote, false);
     if (!sftp_good(st.s)) { return Copied {.s = st.s, .bytes = 0}; }
     if (st.found && st.a.kind == 1) { return Copied {.s = sftp_err(st.s, shown(remote) + " is a directory"), .bytes = 0}; }
@@ -775,8 +781,8 @@ pub Copied fetch(Sftp s0, List(Int) remote, Str local, Bool app) {
     // LOCAL is created (or emptied) once and written through one handle.
     // The app's bytes go to standard output instead; its handle is for an
     // empty path, which never opens, and is never written.
-    File out = filesystem.create(if (app) { "" } else { local });
-    if (!app && !filesystem.is_open(out)) { return Copied {.s = sftp_err(close_remote(o.s, o.body), "cannot write " + local), .bytes = 0}; }
+    File out = if (replace) { filesystem.create(if (app) { "" } else { local }) } else { filesystem.create_new(if (app) { "" } else { local }) };
+    if (!app && !filesystem.is_open(out)) { return Copied {.s = sftp_err(close_remote(o.s, o.body), "cannot write " + local + (if (replace) { "" } else { " (it exists now, or is a link)" })), .bytes = 0}; }
     Copied c = pulled(get_run(pull_new(o.s, o.body, [], if (st.found) { st.a.size } else { 0 }), out, local, app));
     // Closing is where a write the system deferred can still fail.
     Bool closed = app || filesystem.close(out);
