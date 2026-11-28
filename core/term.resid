@@ -112,7 +112,16 @@ List(List(Int)) blank_rows(Int n, List(Int) row, List(List(Int)) acc) {
 // Copies with one part changed
 // ============================================================================
 
-Term t_cur(Term t, Cur c) {
+// A cursor moved inside a screen of rows x cols (unchanged when it is).
+Cur inside(Cur c, Int rows, Int cols) {
+    if (c.x >= 0 && c.x < cols && c.y >= 0 && c.y < rows) { return c; }
+    return Cur {.x = clamp(c.x, 0, cols - 1), .y = clamp(c.y, 0, rows - 1), .attr = c.attr, .wrap = false};
+}
+
+// Every cursor the screen takes is inside it: a saved one may be from
+// before a resize.
+Term t_cur(Term t, Cur c0) {
+    Cur c = inside(c0, t.rows, t.cols);
     return Term {.rows = t.rows, .cols = t.cols, .scr = t.scr, .top = t.top, .bot = t.bot, .c = c, .saved = t.saved, .modes = t.modes,
         .alt = t.alt, .prim = t.prim, .main_cur = t.main_cur, .p = t.p, .sb = t.sb, .title = t.title, .replies = t.replies, .clip = t.clip, .bell = t.bell, .last = t.last};
 }
@@ -246,15 +255,18 @@ Term ground(Term t, Int c) {
     if (p.need > 0) {
         if ((c & 192) != 128) { return ground(t_par(t, par_new()), c); }
         Int cp = (p.cp << 6) | (c & 63);
-        Par p2 = Par {.st = 0, .ps = [], .cur = -1, .inter = [], .priv = 0, .osc = [], .need = p.need - 1, .cp = cp};
+        Par p2 = Par {.st = 0, .ps = [], .cur = -1, .inter = [], .priv = p.priv, .osc = [], .need = p.need - 1, .cp = cp};
         if (p.need > 1) { return t_par(t, p2); }
-        Bool bad = cp > 1114111 || (cp >= 55296 && cp <= 57343);
+        // Overlong forms (an ESC as E0 80 9B), surrogates, beyond U+10FFFF
+        // and the C1 controls (U+0080-U+009F, which some terminals obey)
+        // are shown as U+FFFD, never stored as what they encode.
+        Bool bad = cp < p.priv || cp > 1114111 || (cp >= 55296 && cp <= 57343) || (cp >= 128 && cp <= 159);
         return put_char(t_par(t, par_new()), if (bad) { 65533 } else { cp });
     }
     if (c < 128) { return put_char(t, c); }
-    if (c >= 194 && c <= 223) { return t_par(t, Par {.st = 0, .ps = [], .cur = -1, .inter = [], .priv = 0, .osc = [], .need = 1, .cp = c & 31}); }
-    if (c >= 224 && c <= 239) { return t_par(t, Par {.st = 0, .ps = [], .cur = -1, .inter = [], .priv = 0, .osc = [], .need = 2, .cp = c & 15}); }
-    if (c >= 240 && c <= 244) { return t_par(t, Par {.st = 0, .ps = [], .cur = -1, .inter = [], .priv = 0, .osc = [], .need = 3, .cp = c & 7}); }
+    if (c >= 194 && c <= 223) { return t_par(t, Par {.st = 0, .ps = [], .cur = -1, .inter = [], .priv = 128, .osc = [], .need = 1, .cp = c & 31}); }
+    if (c >= 224 && c <= 239) { return t_par(t, Par {.st = 0, .ps = [], .cur = -1, .inter = [], .priv = 2048, .osc = [], .need = 2, .cp = c & 15}); }
+    if (c >= 240 && c <= 244) { return t_par(t, Par {.st = 0, .ps = [], .cur = -1, .inter = [], .priv = 65536, .osc = [], .need = 3, .cp = c & 7}); }
     return put_char(t, 65533);
 }
 
@@ -438,7 +450,10 @@ Term csi(Term t, Int f, List(Int) ps) {
     if (f == 88) { return chars(t, n, 2); }
     if (f == 83) { return scroll_up(t, n); }
     if (f == 84) { return if (ps.len() <= 1) { scroll_down(t, n) } else { t }; }
-    if (f == 98) { return repeat(t, min(n, 65535)); }
+    // REP: at most a line's worth (65535 copies of a character, each a
+    // copy of the row and the screen, cost the emulator, or pylond, a
+    // second or more for seven bytes).
+    if (f == 98) { return repeat(t, min(n, t.cols)); }
     if (f == 109) { return t_cur(t, pen(t.c, sgr(t.c.attr, if (ps.len() == 0) { [0] } else { ps }, 0))); }
     if (f == 114) {
         Int top = arg(ps, 0, 1) - 1;
@@ -493,7 +508,7 @@ Term alt_screen(Term t, Bool on, Bool cursor) {
             .alt = true, .prim = t.scr, .main_cur = t.c, .p = t.p, .sb = t.sb, .title = t.title, .replies = t.replies, .clip = t.clip, .bell = t.bell, .last = t.last};
         return u;
     }
-    Cur c = if (cursor) { t.main_cur } else { t.c };
+    Cur c = inside(if (cursor) { t.main_cur } else { t.c }, t.rows, t.cols);
     List(List(Int)) scr = if (t.prim.len() == t.rows) { t.prim } else { blank_screen(t.rows, t.cols, attr_default()) };
     return Term {.rows = t.rows, .cols = t.cols, .scr = scr, .top = 0, .bot = t.rows - 1, .c = c, .saved = t.saved, .modes = t.modes,
         .alt = false, .prim = [], .main_cur = c, .p = t.p, .sb = t.sb, .title = t.title, .replies = t.replies, .clip = t.clip, .bell = t.bell, .last = t.last};
@@ -681,8 +696,8 @@ pub Term term_resize(Term t, Int rows0, Int cols0) {
     List(List(Int)) main = if (t.alt) { fit_rows(fit_cols(t.prim, cols, 0, []), rows, cols) } else { [] };
     Cur c = Cur {.x = clamp(t.c.x, 0, cols - 1), .y = clamp(t.c.y - drop_n, 0, rows - 1), .attr = t.c.attr, .wrap = false};
     List(List(Int)) sb = if (!t.alt && drop_n > 0) { t.sb.concat(cut[0..drop_n]) } else { t.sb };
-    return Term {.rows = rows, .cols = cols, .scr = scr, .top = 0, .bot = rows - 1, .c = c, .saved = t.saved, .modes = t.modes,
-        .alt = t.alt, .prim = main, .main_cur = t.main_cur, .p = t.p, .sb = sb, .title = t.title, .replies = t.replies, .clip = t.clip, .bell = t.bell, .last = t.last};
+    return Term {.rows = rows, .cols = cols, .scr = scr, .top = 0, .bot = rows - 1, .c = c, .saved = inside(t.saved, rows, cols), .modes = t.modes,
+        .alt = t.alt, .prim = main, .main_cur = inside(t.main_cur, rows, cols), .p = t.p, .sb = sb, .title = t.title, .replies = t.replies, .clip = t.clip, .bell = t.bell, .last = t.last};
 }
 
 List(List(Int)) fit_cols(List(List(Int)) s, Int cols, Int i, List(List(Int)) acc) {

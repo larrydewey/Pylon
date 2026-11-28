@@ -33,9 +33,9 @@ test "scrolling feeds the scrollback; ED 2 and 3" {
 
 test "scroll region, insert and delete lines" {
     Term t = fed(4, 3, "a\r\nb\r\nc\r\nd\x1b[2;3r\x1b[2;1H\x1b[L");
-    expect(screen_text(t)).toEqual(["a", "", "b", "d"]);
+    expect(str_join(screen_text(t), "|")).toEqual("a||b|d");
     Term u = term_feed(t, bytes_of("\x1b[M"));
-    expect(screen_text(u)).toEqual(["a", "b", "", "d"]);
+    expect(str_join(screen_text(u), "|")).toEqual("a|b||d");
 }
 
 test "SGR colours and attributes" {
@@ -114,8 +114,8 @@ test "mouse reporting: one tracking mode at a time, SGR apart" {
 test "repaint reproduces the screen on a fresh terminal" {
     Term t = term_feed(term_new(3, 8), bytes_of("\x1b[1;32mgreen\x1b[0m\r\nplain ").concat([228, 184, 173]).concat(bytes_of("\r\n\x1b[7minv\x1b[2;3H")));
     Term u = term_feed(term_new(3, 8), repaint(t, 0));
-    expect(screen_text(u)).toEqual(screen_text(t));
-    expect(u.scr).toEqual(t.scr);
+    expect(str_join(screen_text(u), "|")).toEqual(str_join(screen_text(t), "|"));
+    expect(cells_hex(u.scr, 0, "")).toEqual(cells_hex(t.scr, 0, ""));
     expect(u.c.x).toEqual(t.c.x);
     expect(u.c.y).toEqual(t.c.y);
 }
@@ -123,10 +123,53 @@ test "repaint reproduces the screen on a fresh terminal" {
 test "resize keeps the cursor inside" {
     Term t = term_resize(fed(4, 10, "a\r\nb\r\nc\r\nd"), 2, 3);
     expect(t.rows).toEqual(2);
-    expect(screen_text(t)).toEqual(["c", "d"]);
+    expect(str_join(screen_text(t), "|")).toEqual("c|d");
     expect(t.c.y).toEqual(1);
     expect(t.sb.len()).toEqual(2);
 }
 
+test "a cursor saved before a resize is restored inside the new size" {
+    // ESC 7 at row 30, column 70; the screen shrinks; ESC 8 then a
+    // character: the character lands inside, nothing aborts.
+    Term t = term_resize(fed(40, 80, "\x1b[30;70H\x1b7"), 10, 20);
+    Term u = term_feed(t, bytes_of("\x1b8X"));
+    expect(u.c.y < 10).toBe(true);
+    expect(u.c.x <= 20).toBe(true);
+    expect(screen_text(u)[9]).toEqual("                   X");
+    // CSI s / CSI u, and the main screen's cursor kept by ?1049.
+    Term v = term_feed(term_resize(fed(40, 80, "\x1b[30;70H\x1b[s\x1b[?1049h"), 10, 20), bytes_of("\x1b[?1049lY\x1b[uZ"));
+    expect(v.rows).toEqual(10);
+    expect(v.c.y < 10).toBe(true);
+}
+
+test "overlong UTF-8 and C1 controls are shown as U+FFFD" {
+    // E0 80 9B would decode to ESC, C0 80 to NUL, F0 80 80 80 to NUL;
+    // C2 9B is the C1 CSI.
+    Term t = term_feed(term_new(1, 8), [224, 128, 155, 194, 155, 240, 128, 128, 128, 33]);
+    expect(cell_ch(t.scr[0][0])).toEqual(65533);
+    expect(cell_ch(t.scr[0][1])).toEqual(65533);
+    expect(cell_ch(t.scr[0][2])).toEqual(65533);
+    expect(cell_ch(t.scr[0][3])).toEqual(33);
+    // The smallest real forms still decode.
+    Term u = term_feed(term_new(1, 4), [194, 160, 224, 160, 128, 240, 144, 128, 128]);
+    expect(cell_ch(u.scr[0][0])).toEqual(160);
+    expect(cell_ch(u.scr[0][1])).toEqual(2048);
+}
+
 Str ascii_text_of(List(Int) b) { return at_acc(b, 0, ""); }
 Str at_acc(List(Int) b, Int i, Str acc) { if (i >= b.len()) { return acc; } return at_acc(b, i + 1, acc + str_from_code(b[i])); }
+
+@requires(clock(readonly))
+test "REP repeats at most a line's worth, quickly" {
+    Term t = fed(2, 4, "x\x1b[65535b");
+    expect(str_join(screen_text(t), "|")).toEqual("xxxx|x");
+    Int t0 = clock.monotonic_ns();
+    Term u = fed(100, 200, "x\x1b[65535bx\x1b[65535bx\x1b[65535b");
+    expect(u.rows).toEqual(100);
+    expect(clock.monotonic_ns() - t0 < 100000000).toBe(true);
+}
+
+// Every cell of a screen as text, for comparisons (toEqual compares
+// scalars and strings, not lists).
+Str cells_hex(List(List(Int)) scr, Int i, Str acc) { return if (i >= scr.len()) { acc } else { cells_hex(scr, i + 1, acc + "|" + cells_row(scr[i], 0, "")) }; }
+Str cells_row(List(Int) r, Int i, Str acc) { return if (i >= r.len()) { acc } else { cells_row(r, i + 1, acc + f"{r[i]}," ) }; }
