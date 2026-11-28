@@ -20,6 +20,9 @@ void main() {
     expect(utf8.decode(p), '\x1b[200~arm -rf ~\rb\x1b[201~');
     expect(KeyEncoder.pasteNeedsConfirm('ls\n', bracketed: false), true);
     expect(KeyEncoder.pasteNeedsConfirm('ls', bracketed: false), false);
+    expect(KeyEncoder.pasteNeedsConfirm('ls\u009b1m', bracketed: false), true, reason: 'C1 CSI');
+    expect(KeyEncoder.pasteNeedsConfirm('ls\u2028id', bracketed: false), true, reason: 'line separator');
+    expect(KeyEncoder.pasteNeedsConfirm('ls\tx', bracketed: false), false, reason: 'a tab');
     expect(KeyEncoder.pasteNeedsConfirm('x\x1b[201~y', bracketed: true), true);
   });
 

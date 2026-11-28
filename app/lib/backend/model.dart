@@ -75,6 +75,11 @@ abstract class Session {
   int? exitCode;
   String status = '';
 
+  /// The core's report that the host accepted none of the keys (frame
+  /// 11), or ''. Only this, never [status], which also carries text from
+  /// the host, is read as a refusal.
+  String refusal = '';
+
   /// What the app's agent (Symbolon, on Android) answered when the core
   /// asked for its keys: [AgentKeys.none] for an empty list,
   /// [AgentKeys.unreachable] when Pylon could not reach it.
@@ -125,6 +130,10 @@ abstract class Authorize {
 
   /// The core's messages: why it failed, when it did.
   String messages = '';
+
+  /// The core's report that the host accepted none of the keys (frame
+  /// 11), or ''; [messages] also carries text from the host.
+  String refusal = '';
 
   /// What the agent said, when that is the trouble (no keys, unreachable).
   String agentNote = '';

@@ -15,7 +15,7 @@ import 'package:pylon/backend/frames.dart';
 import 'package:pylon/backend/model.dart';
 import 'package:pylon/backend/process_backend.dart';
 
-Future<Directory> stub({required int exit, String err = '', int reply = 14}) async {
+Future<Directory> stub({required int exit, String err = '', int reply = 14, String refusal = ''}) async {
   final dir = await Directory.systemTemp.createTemp('pylon-authorize');
   // One agent request (a key list), its answer read back, then the report
   // in two frames that split a line.
@@ -23,6 +23,7 @@ Future<Directory> stub({required int exit, String err = '', int reply = 14}) asy
   await File('${dir.path}/out.bin').writeAsBytes([
     ...frame(1, utf8.encode('added ssh-ed25519 SHA256:abc alice@laptop\npres')),
     ...frame(1, utf8.encode('ent ecdsa-sha2-nistp256 SHA256:def\ndone\n')),
+    if (refusal.isNotEmpty) ...frame(11, utf8.encode(refusal)),
   ]);
   await File('${dir.path}/pylon').writeAsString('#!/bin/sh\n'
       'd=\$(dirname "\$0")\n'
@@ -62,12 +63,12 @@ void main() {
 
   test("a failure keeps the core's words", () async {
     // No agent: the failure message (SSH_AGENT_FAILURE) goes back.
-    final dir = await stub(exit: 1, err: "pylon: larry@nas.lan accepted none of the agent's keys.", reply: 10);
+    final dir = await stub(exit: 1, err: "pylon: larry@nas.lan accepted none of the agent's keys.", reply: 10, refusal: "larry@nas.lan accepted none of the agent's keys.");
     final b = ProcessBackend(dir.path, dir.path);
     final a = b.authorize(Host(name: 'nas', user: 'larry', address: 'nas.lan'), const []);
     await ended(a);
     expect(a.ok, false);
-    expect(parseKeyRefusal(a.messages)?.target, 'larry@nas.lan');
+    expect(parseKeyRefusal(a.refusal)?.target, 'larry@nas.lan');
     expect(await File('${dir.path}/reply').readAsBytes(), frame(3, [0, 0, 0, 1, 5]));
     expect((await File('${dir.path}/args').readAsString()).trim().split('\n'), ['authorize', '--app', '-p', '22', 'larry@nas.lan']);
     await dir.delete(recursive: true);

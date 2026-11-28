@@ -64,7 +64,7 @@ KeyRefusal? parseKeyRefusal(String text) {
       commands.add(l.trim());
     } else if (l.trimLeft().startsWith('chmod ')) {
       fix = l.trim();
-    } else if (l.startsWith('To let a key in') || l.startsWith('Or append')) {
+    } else if (l.startsWith('To let ') || l.startsWith('Or append')) {
       howTo = true;
     } else if (l.trim().isNotEmpty && l.trim() != 'Offered:' && !howTo) {
       notes.add(l.trim());

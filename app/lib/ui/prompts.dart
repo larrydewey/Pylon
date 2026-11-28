@@ -162,11 +162,19 @@ Future<bool> confirmDisconnect(BuildContext context, Session s) async {
 Future<void> pasteInto(BuildContext context, Session s) async {
   final d = await Clipboard.getData(Clipboard.kTextPlain);
   final t = d?.text ?? '';
-  if (t.isEmpty) return;
+  if (t.isEmpty || !context.mounted) return;
+  await pasteText(context, s, t);
+}
+
+/// [t] pasted into [s], as [pasteInto] does: what the keyboard commits
+/// that is more than typing (its clipboard, holding a line break or
+/// control characters) comes here too.
+Future<void> pasteText(BuildContext context, Session s, String t) async {
   final bracketed = s.screen.bracketedPaste;
   if (KeyEncoder.pasteNeedsConfirm(t, bracketed: bracketed)) {
     if (!context.mounted) return;
-    final lines = '\n'.allMatches(t).length + 1;
+    // Lines as the shell counts them: a carriage return ends one too.
+    final lines = RegExp('\r\n|\r|\n').allMatches(t).length + 1;
     final ok = await showModalBottomSheet<bool>(
       context: context,
       backgroundColor: P.surface,
@@ -177,11 +185,14 @@ Future<void> pasteInto(BuildContext context, Session s) async {
           const SizedBox(height: 8),
           const Text("The program running isn't expecting a paste, so each line would run as a command as soon as it arrives.", style: TextStyle(color: Color(0xFFC9D1DB))),
           const SizedBox(height: 12),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(color: P.ink2, borderRadius: BorderRadius.circular(10), border: Border.all(color: P.line)),
-            child: Text(visible(t.length > 600 ? '${t.substring(0, 600)}…' : t), style: const TextStyle(fontFamily: mono, fontSize: 12)),
+          // All of it, scrolled when long: what is pasted is what is shown.
+          Flexible(
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(color: P.ink2, borderRadius: BorderRadius.circular(10), border: Border.all(color: P.line)),
+              child: SingleChildScrollView(child: Text(visible(t), key: const Key('paste-text'), style: const TextStyle(fontFamily: mono, fontSize: 12))),
+            ),
           ),
           const SizedBox(height: 14),
           FilledButton(onPressed: () => Navigator.pop(c, true), child: Text('Paste $lines lines')),

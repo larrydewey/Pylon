@@ -56,6 +56,10 @@ abstract class FileSession {
   /// refusals); the reason when the session ended.
   String status = '';
 
+  /// The core's report that the host accepted none of the keys (frame
+  /// 11), or ''; [status] also carries text from the host.
+  String refusal = '';
+
   /// Set when the session ended (the connection failed or closed).
   bool ended = false;
 

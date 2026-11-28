@@ -58,7 +58,7 @@ class Palette {
 /// method has somewhere to type into; keys it does not turn into text
 /// (Enter, arrows, Ctrl and Alt chords) bubble up to this view first.
 class TermView extends StatefulWidget {
-  const TermView({super.key, required this.screen, required this.onInput, required this.onResize, this.fontSize = 13, this.ctrl = false, this.alt = false, this.onModsUsed, this.autofocus = false, this.onFocused, this.cursor = P.teal, this.reserved, this.scrollback, this.mouse = true});
+  const TermView({super.key, required this.screen, required this.onInput, required this.onResize, this.fontSize = 13, this.ctrl = false, this.alt = false, this.onModsUsed, this.autofocus = false, this.onFocused, this.cursor = P.teal, this.reserved, this.scrollback, this.mouse = true, this.onPaste});
 
   final Screen screen;
 
@@ -68,6 +68,13 @@ class TermView extends StatefulWidget {
   /// Touches and the mouse go to a program that asks for mouse reports.
   final bool mouse;
   final void Function(List<int> bytes) onInput;
+
+  /// Text the keyboard committed that is more than typing (several
+  /// characters with a line break or a control among them, as from its
+  /// clipboard): a paste, to be confirmed and bracketed like one. Without
+  /// it such text is sent as a bracketed paste when the program asked for
+  /// one, else with its controls dropped.
+  final void Function(String text)? onPaste;
   final void Function(int rows, int cols) onResize;
   final double fontSize;
   final bool ctrl, alt;
@@ -686,6 +693,18 @@ class TermViewState extends State<TermView> {
                   keyboardType: TextInputType.visiblePassword,
                   onChanged: (v) {
                     if (v.isEmpty) return;
+                    if (v.runes.length > 1 && KeyEncoder.hasControls(v)) {
+                      _text.clear();
+                      final p = widget.onPaste;
+                      if (p != null) {
+                        p(v);
+                      } else if (widget.screen.bracketedPaste) {
+                        _send(KeyEncoder.paste(v, bracketed: true));
+                      } else {
+                        _send(KeyEncoder.text(String.fromCharCodes(v.runes.where((c) => !KeyEncoder.hasControls(String.fromCharCode(c)))), ctrl: false, alt: false));
+                      }
+                      return;
+                    }
                     _send(KeyEncoder.text(v, ctrl: widget.ctrl, alt: widget.alt));
                     widget.onModsUsed?.call();
                     _text.clear();

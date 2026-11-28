@@ -179,6 +179,7 @@ class _TerminalPageState extends State<TerminalPage> {
             onModsUsed: () => setState(() => ctrl = alt = false),
             onInput: s.input,
             onResize: s.resize,
+            onPaste: (t) => pasteText(context, s, t),
           ),
         ),
         if (local) const LocalNote(),

@@ -303,6 +303,7 @@ class DesktopShellState extends State<DesktopShell> {
             onFocused: () => ws.focus(p),
             onInput: s.input,
             onResize: s.resize,
+            onPaste: (t) => pasteText(context, s, t),
           ),
         ),
       ]),

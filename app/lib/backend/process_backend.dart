@@ -33,6 +33,33 @@ abstract class Conduit {
   void close();
 }
 
+/// Whether an agent request from the core (length (4) | type | body) is
+/// one the core makes: the key list (11), a signature (13), or the
+/// session-bind extension (27). Anything else is answered with a failure
+/// without reaching the agent, so nothing on the core's output can ask
+/// Symbolon to add, remove or lock keys.
+bool agentRequestAllowed(List<int> req) {
+  if (req.length < 5) return false;
+  // One message, exactly: its length is all of the rest.
+  if (((req[0] << 24) | (req[1] << 16) | (req[2] << 8) | req[3]) != req.length - 4) return false;
+  final t = req[4];
+  if (t == 11 || t == 13) return true;
+  if (t != 27 || req.length < 9) return false;
+  const name = 'session-bind@openssh.com';
+  final n = (req[5] << 24) | (req[6] << 16) | (req[7] << 8) | req[8];
+  return n == name.length && req.length >= 9 + n && String.fromCharCodes(req.sublist(9, 9 + n)) == name;
+}
+
+/// The last [max] characters of [s] (from a line's start when one is
+/// near): what the core and the host wrote on standard error is shown,
+/// and a host writing without end must not grow it without end.
+String keepTail(String s, {int max = 16384}) {
+  if (s.length <= max) return s;
+  final t = s.substring(s.length - max);
+  final nl = t.indexOf('\n');
+  return '…\n${nl >= 0 && nl < 1024 ? t.substring(nl + 1) : t}';
+}
+
 class ProcessConduit implements Conduit {
   ProcessConduit(this.p) {
     // An ended process's input takes nothing more.
@@ -308,13 +335,16 @@ class ProcSession extends Session {
           _onLink(p[0], utf8.decode(p.sublist(1), allowMalformed: true));
         } else if (t == 10 && p.length == 4) {
           keptSession = (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+        } else if (t == 11) {
+          refusal = utf8.decode(p, allowMalformed: true);
+          changed();
         }
       }
     });
     // The core's own messages (prompts, refusals) are text for the
     // principal; shown escaped, never interpreted.
     _conn!.messages.listen((s) {
-      status = (_starting ? '' : status) + s;
+      status = keepTail((_starting ? '' : status) + s);
       changed();
     });
     _conn!.exitCode.then((c) {
@@ -348,7 +378,7 @@ class ProcSession extends Session {
   }
 
   Future<void> _agentRequest(Uint8List req) async {
-    final a = b.agent;
+    final a = agentRequestAllowed(req) ? b.agent : null;
     // No agent: an empty failure message (SSH_AGENT_FAILURE).
     final reply = a == null ? null : await a(_agentConn, req);
     // A request for the agent's keys (11): an empty answer (12, count 0)
@@ -457,7 +487,7 @@ class ProcFiles extends FileSession {
     }
     _conn!.output.listen(_onFrames);
     _conn!.messages.listen((m) {
-      status = (status.startsWith('Connecting') ? '' : status) + m;
+      status = keepTail((status.startsWith('Connecting') ? '' : status) + m);
       changed();
     });
     _conn!.exitCode.then((c) => _end(status.trim().isEmpty ? 'The connection closed ($c)' : status.trim()));
@@ -489,12 +519,15 @@ class ProcFiles extends FileSession {
         final a = _answer;
         _answer = null;
         a?.complete(Uint8List.fromList(p));
+      } else if (t == 11) {
+        refusal = utf8.decode(p, allowMalformed: true);
+        changed();
       }
     }
   }
 
   Future<void> _agentRequest(Uint8List req) async {
-    final a = b.agent;
+    final a = agentRequestAllowed(req) ? b.agent : null;
     final reply = a == null ? null : await a(_agentConn, req);
     if (a != null && req.length >= 5 && req[4] == 11 && keysIn(reply) != AgentKeys.some) {
       status = keysIn(reply) == AgentKeys.none ? 'Symbolon offered no keys.' : 'Pylon cannot reach Symbolon.';
@@ -616,7 +649,7 @@ class ProcAuthorize extends Authorize {
     }
     _conn!.output.listen(_onFrames);
     _conn!.messages.listen((m) {
-      messages += m;
+      messages = keepTail(messages + m);
       changed();
     });
     _conn!.exitCode.then((c) => _end(_reported ?? c, null));
@@ -631,6 +664,9 @@ class ProcAuthorize extends Authorize {
         _agentRequest(Uint8List.fromList(p));
       } else if (t == 5 && p.length == 1) {
         _reported = p[0];
+      } else if (t == 11) {
+        refusal = utf8.decode(p, allowMalformed: true);
+        changed();
       }
     }
   }
@@ -647,7 +683,7 @@ class ProcAuthorize extends Authorize {
   }
 
   Future<void> _agentRequest(Uint8List req) async {
-    final a = b.agent;
+    final a = agentRequestAllowed(req) ? b.agent : null;
     final reply = a == null ? null : await a(_agentConn, req);
     if (a != null && req.length >= 5 && req[4] == 11 && keysIn(reply) != AgentKeys.some) {
       agentNote = keysIn(reply) == AgentKeys.none ? 'Symbolon offered no keys.' : 'Pylon cannot reach Symbolon.';

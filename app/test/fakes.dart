@@ -83,9 +83,10 @@ class FakeAuthorize extends Authorize {
   FakeAuthorize(super.host, super.keys, {super.ca});
   bool closed = false;
 
-  void finish(bool ok, {List<ReportLine> report = const [], String messages = ''}) {
+  void finish(bool ok, {List<ReportLine> report = const [], String messages = '', String refusal = ''}) {
     lines.addAll(report);
     this.messages = messages;
+    this.refusal = refusal;
     this.ok = ok;
     changed();
   }

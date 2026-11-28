@@ -3,6 +3,7 @@
 // puts it on the clipboard without a prompt; a tap clears it. Kept to the
 // tmux pane it began in when "Pane only" is on. And the clipboard prompt
 // for a program's OSC 52 writes: one sheet, offering the latest.
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
@@ -252,6 +253,30 @@ void main() {
     await tester.pump(const Duration(seconds: 30));
     expect(clip.text, '');
   });
+
+  test('a copy holds no controls, no reordering, and no hidden text', () {
+    final s = text(1, 12, ['a\x1bb\u202ec\u0085d']);
+    expect(s.textBetween((0, 0), (11, 0)), 'a\ufffdb\ufffdc\ufffdd');
+    // Hidden (SGR 8) cells copy as blanks, as they show.
+    final h = text(1, 8, ['ok;rm']);
+    for (var x = 2; x < 5; x++) {
+      h.attr[x] |= 1 << 24;
+    }
+    expect(h.textBetween((0, 0), (7, 0)), 'ok');
+  });
+
+  testWidgets('a paste to confirm is shown whole, its lines counted as the shell runs them', (tester) async {
+    late BuildContext ctx;
+    await tester.pumpWidget(MaterialApp(theme: pylonTheme(), home: Scaffold(body: Builder(builder: (c) {
+      ctx = c;
+      return const SizedBox();
+    }))));
+    final s = FakeSession(Host(name: 'h', user: 'u', address: 'h'));
+    unawaited(pasteText(ctx, s, '${'a' * 700}\rTAIL'));
+    await tester.pumpAndSettle();
+    expect(find.text('Paste 2 lines into the shell?'), findsOneWidget);
+    expect(find.textContaining('TAIL'), findsOneWidget);
+  });
 }
 
 /// The platform clipboard, in memory.
@@ -271,4 +296,5 @@ FakeClip fakeClipboard(WidgetTester tester) {
     return null;
   });
   return clip;
+
 }

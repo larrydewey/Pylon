@@ -34,7 +34,7 @@ class _SessionNoteState extends State<SessionNote> {
     final s = widget.session;
     final text = visible(s.status.trim());
     if (text.isEmpty) return const SizedBox.shrink();
-    final refusal = s.local ? null : parseKeyRefusal(s.status);
+    final refusal = s.local || s.refusal.isEmpty ? null : parseKeyRefusal(s.refusal);
     if (refusal != null) {
       // Above the terminal, which keeps some room: the card scrolls.
       return ConstrainedBox(

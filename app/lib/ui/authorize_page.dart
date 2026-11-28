@@ -118,7 +118,7 @@ class _AuthorizePageState extends State<AuthorizePage> {
   }
 
   List<Widget> _result(Authorize a) {
-    final refusal = a.ok == false ? parseKeyRefusal(a.messages) : null;
+    final refusal = a.ok == false && a.refusal.isNotEmpty ? parseKeyRefusal(a.refusal) : null;
     return [
       if (a.ok == null) ...[
         const SizedBox(height: 12),

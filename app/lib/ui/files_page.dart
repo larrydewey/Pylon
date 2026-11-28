@@ -691,7 +691,7 @@ class _FilesPageState extends State<FilesPage> {
       child: const Text('Reconnect'),
     );
     // The host refused every key: what to do about it, then a way back.
-    final refusal = retry ? parseKeyRefusal(text) : null;
+    final refusal = retry && fs.refusal.isNotEmpty ? parseKeyRefusal(fs.refusal) : null;
     if (refusal != null) {
       return ListView(
         padding: const EdgeInsets.only(bottom: 24),

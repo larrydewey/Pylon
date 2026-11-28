@@ -66,8 +66,13 @@ class KeyEncoder {
   /// bracketed paste (SPEC 12).
   static bool pasteNeedsConfirm(String t, {required bool bracketed}) {
     if (bracketed) return stripPasteMarkers(t) != t;
-    return t.codeUnits.any((c) => c < 0x20 && c != 0x09);
+    return hasControls(t);
   }
+
+  /// Whether [t] holds a control character other than a tab (C0, DEL,
+  /// C1) or a line or paragraph separator.
+  static bool hasControls(String t) =>
+      t.runes.any((c) => (c < 0x20 && c != 0x09) || (c >= 0x7f && c <= 0x9f) || c == 0x2028 || c == 0x2029);
 
   /// [t] without paste markers, removed until none is left: removing one
   /// can join the text around it into another (`\x1b[20\x1b[201~1~`), so a

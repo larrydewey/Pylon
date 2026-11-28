@@ -138,12 +138,19 @@ class Screen {
       final sb = StringBuffer();
       for (var x = from < pl ? pl : from; x <= (to > pr ? pr : to); x++) {
         final c = at(x, y);
-        if (c != 0) sb.writeCharCode(c);
+        if (c != 0) sb.writeCharCode(A.hidden(attr[y * cols + x]) ? 32 : copyable(c));
       }
       lines.add(sb.toString().trimRight());
     }
     return lines.join('\n');
   }
+
+  /// [c] as copied: controls (C0, DEL, C1) and the characters that
+  /// reorder text around them (bidi embeddings, overrides, isolates and
+  /// marks, the line and paragraph separators) as U+FFFD, so a selection
+  /// pastes as what it showed.
+  static int copyable(int c) =>
+      c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) ? 0xfffd : c;
 
   /// [a] and [b] in reading order.
   static ((int, int), (int, int)) ordered((int, int) a, (int, int) b) =>
