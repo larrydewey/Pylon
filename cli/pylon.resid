@@ -522,6 +522,9 @@ Int pylon_transfer(Conn c, Remote r, Str local, Int op, Bool resume, Opts o, Boo
     if (!path_ok(bytes_of(r.path))) { _ = disconnect(c, "done"); eprintln("pylon: the Pylon protocol (v1) takes remote paths of printable ASCII only"); return 2; }
     List(UInt(8)) data = if (op == 1 || resume) { filesystem.read_bytes_u8(local) } else { [] };
     if (data.len() > file_max()) { _ = disconnect(c, "done"); eprintln("pylon: " + local + " is larger than 64 MiB (the Pylon protocol v1 limit)"); return 1; }
+    // A whole-file read that fails part way gives what it had read: sent
+    // with its own size and hash, that prefix would pass for the file.
+    if (op == 1 && data.len() != filesystem.size(local)) { _ = disconnect(c, "done"); eprintln("pylon: cannot read " + local + " whole (a read failed, or it changed while it was read)"); return 1; }
     Up u = pylon_up(c, r.host, o.pylond, o.pflags, direct);
     if (u.code >= 0) { return u.code; }
     eprintln("pylon: Pylon protocol session to " + addr_port(u.l.addr, u.l.port) + " (experimental); SSH closed");

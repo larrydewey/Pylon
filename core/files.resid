@@ -68,7 +68,16 @@ pub List(UInt(8)) get_reply(Str path, List(Int) hashes) {
     if (!filesystem.exists(path)) { return bytes_u8(refusal("no such file")); }
     if (filesystem.is_dir(path)) { return bytes_u8(refusal("is a directory")); }
     List(UInt(8)) data = filesystem.read_bytes_u8(path);
+    return get_reply_of(data, filesystem.size(path), hashes);
+}
+
+// get_reply for the bytes a whole-file read gave, and the size the file
+// has. A read that fails part way gives what it had read: that prefix,
+// sent with its own size and hash, would pass for the whole file, so
+// bytes that are not the whole file are refused.
+pub List(UInt(8)) get_reply_of(List(UInt(8)) data, Int size, List(Int) hashes) {
     if (data.len() > file_max()) { return bytes_u8(refusal("larger than 64 MiB (the Pylon protocol v1 limit)")); }
+    if (data.len() != size) { return bytes_u8(refusal("cannot read the file whole (a read failed, or it changed while it was read)")); }
     Int start = matching_u8(data, hashes, 0) * file_chunk();
     List(Int) head = [0].concat(u64_be(data.len())).concat(u64_be(start)).concat(bytes_int(sha256g(data)));
     return bytes_u8(head).concat(data[start..data.len()]);

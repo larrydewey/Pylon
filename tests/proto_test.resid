@@ -165,6 +165,21 @@ test "file helper: paths beneath $HOME, never hidden, never . or .." {
     expect(xfer_path("relative", "a").path).toEqual("");
 }
 
+test "file helper: a get of bytes short of the file's size is refused" {
+    List(Int) data = bytes_of("hello, pylond");
+    List(Int) whole = bytes_int(get_reply_of(bytes_u8(data), data.len(), []));
+    expect(whole[0]).toEqual(0);
+    expect(be64_at(whole, 1)).toEqual(data.len());
+    // What a read that failed part way gives: a prefix, refused rather than
+    // sent with its own size and hash as if it were the file.
+    List(Int) part = bytes_int(get_reply_of(bytes_u8(data[0..5]), data.len(), []));
+    expect(part[0]).toEqual(1);
+    expect(str_contains(ascii_text(part[1..part.len()]), "cannot read the file whole")).toEqual(true);
+    // A file that cannot be read at all (size -1) is refused too.
+    expect(bytes_int(get_reply_of(bytes_u8([]), 0 - 1, []))[0]).toEqual(1);
+    expect(bytes_int(get_reply_of(bytes_u8([]), 0, []))[0]).toEqual(0);
+}
+
 @requires(filesystem, declassify)
 test "file helper: a put, a resume, a get, and refusals" {
     Str home = "/tmp/pylon-proto-test-" + hex_encode(random_bytes(8));
