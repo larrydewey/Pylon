@@ -880,22 +880,36 @@ Copied push_end(Push p) {
 // The local file LOCAL into REMOTE (created or truncated, mode 0600 if
 // new; with `replace` false a REMOTE that exists is refused, O_EXCL),
 // read in pieces as they are sent, so it is never held whole: memory
-// stays flat whatever its size.
+// stays flat whatever its size. The file must give as many bytes as it
+// had when it was opened: one that ends early (a read that failed part
+// way, or a file cut short meanwhile) is an error, never a smaller
+// upload reported as complete.
 @requires(network, declassify, filesystem, clock(readonly))
 pub Copied put_local(Sftp s0, Str local, List(Int) remote, Bool replace) {
     File f = filesystem.open(local);
     if (!filesystem.is_open(f)) { return Copied {.s = sftp_err(s0, "cannot read " + local), .bytes = 0}; }
+    Int want = filesystem.size(local);
+    if (want < 0) { _ = filesystem.close(f); return Copied {.s = sftp_err(s0, "cannot read " + local), .bytes = 0}; }
     Reply o = open_remote(s0, remote, pf_write() | pf_creat() | if (replace) { pf_trunc() } else { pf_excl() }, 384);
     if (str_len(o.s.err) > 0) { _ = filesystem.close(f); return Copied {.s = o.s, .bytes = 0}; }
-    Push p = push_file(push_new(o.s, o.body), f, local);
+    Push p = push_whole(push_file(push_new(o.s, o.body), f, local), want, local);
     _ = filesystem.close(f);
     Copied c = push_end(p);
     return Copied {.s = close_remote(c.s, o.body), .bytes = c.bytes};
 }
 
-// The file's next pieces, with no more than the target in flight. An
-// empty piece is the end of the file while the handle is open; a read
-// that fails closes it.
+// Reading stopped at p.at: short of the WANT bytes the file had, it
+// failed (or the file shrank).
+Push push_whole(Push p, Int want, Str local) {
+    if (p.at >= want) { return p; }
+    return ps(p, p.s, p.at, p.acked, p.out, p.inflight,
+        first_fail(p.fail, "cannot read " + local + ": it ended after " + f"{p.at}" + " of " + f"{want}" + " bytes, so the copy there is incomplete"), p.pace);
+}
+
+// The file's next pieces, with no more than the target in flight, until a
+// read gives nothing. That is not taken to mean the whole file was read:
+// a read that fails may close the handle (an error here) or return what
+// it had and leave it open, so put_local checks the count (push_whole).
 @requires(network, declassify, filesystem, clock(readonly))
 Push push_file(Push p, File f, Str local) {
     if (!sftp_good(p.s) || str_len(p.fail) > 0) { return p; }

@@ -459,6 +459,18 @@ check "sftp: put 8 MiB over a 100 ms round trip in seconds" 0 "" \
 check "sftp: get 8 MiB over a 100 ms round trip in seconds" 0 "" \
     timed "$PYLON" get -p $DPORT "$USER_NAME@127.0.0.1:$RDIR/far.bin" far_down.bin
 check "sftp: the far file is intact both ways" 0 "" cmp far.bin far_down.bin
+# A file that ends early while it is sent (here cut short part way; a
+# read that fails part way looks the same once it leaves the handle open)
+# is an error, never a shorter upload reported as complete.
+short_put() {
+    head -c 33554432 /dev/urandom > short.bin; rm -f "$RDIR/short.bin"
+    # Cut once the upload is under way (the far end has its first bytes).
+    ( for _ in $(seq 200); do
+          [ "$(stat -c %s "$RDIR/short.bin" 2>/dev/null || echo 0)" -gt 0 ] && break; sleep 0.05
+      done; truncate -s 1048576 short.bin ) &
+    "$PYLON" put -p $DPORT --force short.bin "$USER_NAME@127.0.0.1:$RDIR/short.bin"
+}
+check "sftp: a local file that ends early fails the put" 1 "it ended after" short_put
 kill "$(cat delay.pid)" 2>/dev/null
 
 # --- pylon sftp: the interactive browser, and the app's framed requests --------
