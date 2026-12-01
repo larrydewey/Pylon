@@ -10,6 +10,9 @@ Future<void> setSecure(bool on) async {}
 
 bool get desktopLayout => false;
 
+/// No browser to hand links to in the demo.
+Future<bool> openInBrowser(String url) async => false;
+
 final _clip = ExpiringClipboard();
 
 /// Copies from the terminal, cleared after 60 seconds if still there.

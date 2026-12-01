@@ -1320,7 +1320,23 @@ emulator). Within the emulator:
   or two fingers the wheel; a long press is Pylon's own selection, never
   sent. A key turns touch back to scrolling while the program keeps
   asking.
-- **Hyperlinks** (OSC 8) show their real target before opening.
+- **Links.** Web addresses written on screen (plain text beginning
+  `http://` or `https://`) are found by the app in the cells the
+  emulator computed, a full row going on into the next, and underlined.
+  A tap or click on one (Ctrl+click while the program asks for mouse
+  reports, whose taps stay its own), or Open on a selection that is one,
+  never opens it: it shows a sheet of Pylon's own with the site on a
+  line of its own and the whole address exactly as it would open, in
+  ASCII only (a name's labels beyond ASCII in their `xn--` form, other
+  such characters percent-encoded), and names what may mislead: a user
+  name before the site (`https://bank.example@other.example`), letters
+  beyond ASCII in its name, a numeric address, plain `http`. Only Open
+  there hands it to the browser (Android: a browsable activity for an
+  http or https address; Linux: `xdg-open`, no shell); Copy copies it.
+  No other scheme is ever opened, and an address holding a backslash,
+  percent-escapes in its host, or a control, direction or invisible
+  character is not a link. OSC 8 hyperlinks, whose text and target can
+  differ, stay plain text.
 - **No spoofing of Pylon.** Pylon's own prompts (host trust, consent
   hand-off, errors) are drawn outside the terminal area, never inside it.
 - **Limits.** Bounded sequence lengths, bounded image protocols (none in

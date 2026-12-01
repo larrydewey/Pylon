@@ -405,6 +405,18 @@ class MainActivity : FlutterActivity() {
                     val text = call.arguments as? String
                     result.success(text != null && SensitiveClip.copy(this, text))
                 }
+                "openUrl" -> {
+                    // A link the principal chose to open from the link sheet
+                    // (SPEC 12): http or https only, to an app that can browse.
+                    val uri = (call.arguments as? String)?.let { Uri.parse(it) }
+                    val ok = uri != null && (uri.scheme == "http" || uri.scheme == "https") && !uri.host.isNullOrEmpty() && try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+                        true
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        false
+                    }
+                    result.success(ok)
+                }
                 "localStart" -> {
                     val rows = call.argument<Number>("rows")?.toInt() ?: 24
                     val cols = call.argument<Number>("cols")?.toInt() ?: 80

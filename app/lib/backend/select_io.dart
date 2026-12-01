@@ -62,6 +62,25 @@ Future<void> setSecure(bool on) async {
   if (Platform.isAndroid) await platform.invokeMethod('secure', on);
 }
 
+/// Opens an http or https [url] in the browser, once the principal has
+/// seen it (SPEC 12, the link sheet): on Android an activity that can
+/// browse to it, on Linux `xdg-open` (no shell; the address is one
+/// argument and begins with its scheme), on macOS `open`. Anything else is
+/// refused; false when nothing opened it.
+Future<bool> openInBrowser(String url) async {
+  final u = Uri.tryParse(url);
+  if (u == null || (u.scheme != 'http' && u.scheme != 'https') || u.host.isEmpty) return false;
+  try {
+    if (Platform.isAndroid) return await platform.invokeMethod<bool>('openUrl', url) == true;
+    final opener = Platform.isLinux ? 'xdg-open' : Platform.isMacOS ? 'open' : null;
+    if (opener == null) return false;
+    await Process.start(opener, [url], mode: ProcessStartMode.detached);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 final _clip = ExpiringClipboard();
 
 /// Copies [text] from the terminal (Pylon's own selection, or a program's

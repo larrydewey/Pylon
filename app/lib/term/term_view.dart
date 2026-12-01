@@ -9,7 +9,9 @@ import 'package:flutter/services.dart';
 
 import '../backend/select.dart';
 import '../theme.dart';
+import '../ui/link_sheet.dart';
 import 'keys.dart';
+import 'links.dart';
 import 'screen.dart';
 
 /// The 256-colour palette: the 16 ANSI colours (tuned to the app's ink
@@ -53,6 +55,12 @@ class Palette {
 /// extends; handles move either end, and its bar copies it (no prompt: the
 /// principal copies it), selects all, or keeps it to the pane (tmux's
 /// split lines and the panes beside it left out; [paneOnly]).
+///
+/// Web addresses on screen ([findLinks]) are underlined faintly. A tap or
+/// click on one, while the program has not asked for mouse reports (and a
+/// Ctrl+click while it has), shows where it goes and asks before opening it
+/// in the browser ([showLinkSheet]); so does Open on a selection that is
+/// one. A tap is never enough to open a link.
 ///
 /// Focus sits on a hidden text field, so a soft keyboard or an input
 /// method has somewhere to type into; keys it does not turn into text
@@ -129,6 +137,48 @@ class TermViewState extends State<TermView> {
   Size _cellSize = const Size(8, 16);
 
   bool get _mouseOn => widget.mouse && widget.screen.mouseTrack != 0;
+
+  // The links on the screen shown (found once per screen), whether a
+  // Ctrl+click on one is under way (kept from the program while it asks
+  // for the mouse), and whether the mouse is over one.
+  Screen? _linksOf;
+  List<Link> _links = const [];
+  bool _linkClick = false, _overLink = false;
+
+  List<Link> get _shownLinks {
+    final s = _shown;
+    if (s == null) return const [];
+    if (!identical(s, _linksOf)) {
+      _linksOf = s;
+      _links = findLinks(s);
+    }
+    return _links;
+  }
+
+  // The link at [p] (in this view), if any.
+  Link? _linkUnder(Offset p) {
+    final s = _shown;
+    if (s == null) return null;
+    final x = ((p.dx - 8) / _cellSize.width).floor(), y = ((p.dy - 4) / _cellSize.height).floor();
+    if (x < 0 || y < 0 || x >= s.cols || y >= s.rows) return null;
+    final i = y * s.cols + x;
+    for (final l in _shownLinks) {
+      if (l.covers(i)) return l;
+    }
+    return null;
+  }
+
+  void _openLink(String text) {
+    clearSelection();
+    showLinkSheet(context, text);
+  }
+
+  // The selection as an address (its rows joined: a wrapped one breaks
+  // where its row ended), or null when it is not one.
+  String? get _selectedLink {
+    final t = selection?.split('\n').join().trim();
+    return t != null && parseLink(t) != null ? t : null;
+  }
 
   /// A selection keeps to the pane it began in (the line drawing tmux
   /// splits a window with bounds it). Kept for every view while the app
@@ -339,7 +389,13 @@ class TermViewState extends State<TermView> {
   void _down(PointerDownEvent e) {
     final at = _cellAt(e.localPosition);
     if (e.kind == PointerDeviceKind.mouse) {
+      _linkClick = false;
       if (!_mouseOn) return;
+      // Ctrl+click on a link is Pylon's, not the program's.
+      if (e.buttons & kPrimaryMouseButton != 0 && HardwareKeyboard.instance.isControlPressed && _linkUnder(e.localPosition) != null) {
+        _linkClick = true;
+        return;
+      }
       _button = e.buttons & kSecondaryMouseButton != 0
           ? MouseEncoder.right
           : e.buttons & kMiddleMouseButton != 0
@@ -469,6 +525,8 @@ class TermViewState extends State<TermView> {
   }
 
   void _hover(PointerHoverEvent e) {
+    final over = (!_mouseOn || HardwareKeyboard.instance.isControlPressed) && _linkUnder(e.localPosition) != null;
+    if (over != _overLink) setState(() => _overLink = over);
     if (!_mouseOn || widget.screen.mouseTrack != 1003) return;
     final at = _cellAt(e.localPosition);
     if (at == _last) return;
@@ -546,6 +604,7 @@ class TermViewState extends State<TermView> {
             scrollDirection: Axis.horizontal,
             child: Row(mainAxisSize: MainAxisSize.min, children: [
               act('sel-copy', 'Copy', _copy, icon: Icons.copy),
+              if (_selectedLink case final l?) act('sel-open', 'Open', () => _openLink(l), icon: Icons.open_in_new),
               act('sel-all', 'All', _selectAll),
               Semantics(
                 toggled: paneOnly,
@@ -602,7 +661,13 @@ class TermViewState extends State<TermView> {
       _shown = shown;
       final mouse = _mouseOn;
       final sel = _selA == null ? null : Screen.ordered(_selA!, _selB!);
-      return Listener(
+      final links = _shownLinks;
+      return MouseRegion(
+        cursor: _overLink ? SystemMouseCursors.click : MouseCursor.defer,
+        onExit: (_) {
+          if (_overLink) setState(() => _overLink = false);
+        },
+        child: Listener(
         onPointerSignal: (e) {
           if (e is! PointerScrollEvent) return;
           if (mouse) {
@@ -618,9 +683,14 @@ class TermViewState extends State<TermView> {
         onPointerCancel: (e) => _up(e, cancel: true),
         onPointerHover: _hover,
         child: GestureDetector(
-        onTap: () {
+        onTapUp: (d) {
+          final linkClick = _linkClick;
+          _linkClick = false;
           if (_selMade) return; // the long press that made the selection
           if (_selA != null) return clearSelection();
+          // A link, unless the program takes the mouse (then only Ctrl+click).
+          final link = !mouse || linkClick ? _linkUnder(d.localPosition) : null;
+          if (link != null) return _openLink(link.text);
           focus();
         },
         // While the program takes the mouse, drags are its (the Listener's);
@@ -643,7 +713,7 @@ class TermViewState extends State<TermView> {
             if (has) widget.onFocused?.call();
           },
           child: Stack(children: [
-            Positioned.fill(child: Container(color: P.ink2, padding: const EdgeInsets.fromLTRB(8, 4, 8, 4), child: CustomPaint(painter: _ScreenPainter(shown, cell, widget.fontSize, widget.cursor, sel, paneOnly ? _pane : null)))),
+            Positioned.fill(child: Container(color: P.ink2, padding: const EdgeInsets.fromLTRB(8, 4, 8, 4), child: CustomPaint(painter: _ScreenPainter(shown, cell, widget.fontSize, widget.cursor, sel, paneOnly ? _pane : null, links)))),
             if (sel != null) ...[
               _handleFor(true, _clip(sel.$1), cell),
               _handleFor(false, _clip(sel.$2), cell),
@@ -720,13 +790,14 @@ class TermViewState extends State<TermView> {
           ]),
         ),
         ),
+        ),
       );
     });
   }
 }
 
 class _ScreenPainter extends CustomPainter {
-  _ScreenPainter(this.s, this.cell, this.fontSize, this.cursor, this.sel, this.pane);
+  _ScreenPainter(this.s, this.cell, this.fontSize, this.cursor, this.sel, this.pane, this.links);
   final Screen s;
   final Size cell;
   final double fontSize;
@@ -735,6 +806,9 @@ class _ScreenPainter extends CustomPainter {
   // The selection, in reading order, and the pane it keeps to (null: none).
   final ((int, int), (int, int))? sel;
   final (int, int, int, int)? pane;
+
+  /// The links on [s], underlined faintly.
+  final List<Link> links;
 
   bool _selected(int x, int y) {
     final v = sel;
@@ -828,6 +902,16 @@ class _ScreenPainter extends CustomPainter {
       canvas.drawPicture(row.picture);
       canvas.restore();
     }
+    final under = Paint()
+      ..color = P.tealText.withValues(alpha: 0.5)
+      ..strokeWidth = 1;
+    for (final l in links) {
+      for (var y = l.start ~/ cols; y <= l.end ~/ cols; y++) {
+        final x0 = y == l.start ~/ cols ? l.start % cols : 0, x1 = y == l.end ~/ cols ? l.end % cols : cols - 1;
+        final ly = (y + 1) * cell.height - 1.5;
+        canvas.drawLine(Offset(x0 * cell.width, ly), Offset((x1 + 1) * cell.width, ly), under);
+      }
+    }
   }
 
   static final Map<int, _Row> _rows = {};
@@ -868,7 +952,7 @@ class _ScreenPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_ScreenPainter old) => !identical(old.s, s) || old.cell != cell || old.cursor != cursor || old.sel != sel || old.pane != pane;
+  bool shouldRepaint(_ScreenPainter old) => !identical(old.s, s) || old.cell != cell || old.cursor != cursor || old.sel != sel || old.pane != pane || !identical(old.links, links);
 }
 
 /// One row's text as drawn, and what it was drawn from.
