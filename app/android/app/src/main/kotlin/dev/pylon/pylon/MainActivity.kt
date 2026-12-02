@@ -289,6 +289,18 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /**
+     * Back at the app's root: to the background, not finished. Finishing
+     * would destroy this activity, and onDestroy ends every core child, so
+     * one Back too many dropped every live session, roaming ones included.
+     * Sessions end by Disconnect, or by swiping the app out of recents
+     * (ConnectionService.onTaskRemoved).
+     */
+    override fun popSystemNavigator(): Boolean {
+        moveTaskToBack(true)
+        return true
+    }
+
     override fun onDestroy() {
         if (!isChangingConfigurations) endCoreChildren()
         for (id in ArrayList(shells.keys)) closeShell(id)
