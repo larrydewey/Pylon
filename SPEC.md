@@ -1142,6 +1142,14 @@ saying so and naming the session, which a fresh login picks up again:
 left unattended). A stream pylond resets (another client took the
 session over) also ends the client with a message, never silently.
 
+On Android the client cannot notice a sleep it never wakes from: in deep
+sleep nothing of Pylon runs, and a phone asleep longer than 15 minutes
+would lose its link to pylond's clock alone. So while connections are
+open the app wakes the phone every 5 minutes, by an alarm that fires in
+deep sleep (exact when the principal allows exact alarms), and holds the
+CPU for 8 seconds: the client sees the sleep and shakes hands, and the
+link lives on (`ConnectionService.kt`).
+
 The app hears this as frames from `pylon --app`: type 6, the link's state
 (one byte: 0 connected, 1 reconnecting, 2 gone) and the words for it,
 sent on each change and each second while reconnecting; type 10, the

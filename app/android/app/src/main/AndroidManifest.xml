@@ -13,6 +13,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- ConnectionService's wake every few minutes while connections are
+         open, so a sleeping phone's Pylon-protocol link outlives pylond's
+         15 minutes (SPEC 9.8): a few seconds of CPU, by an alarm that fires
+         in deep sleep, exact when the principal allows exact alarms. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <!-- The QR scanner (QrScanner.kt), for a pin shared from another device;
          asked for when first used, and optional: the text can be pasted. -->
     <uses-permission android:name="android.permission.CAMERA" />
@@ -69,6 +75,7 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <receiver android:name=".LinkAlarm" android:exported="false" />
         <service
             android:name=".ConnectionService"
             android:exported="false"
