@@ -138,6 +138,8 @@ class _TerminalPageState extends State<TerminalPage> {
         shape: local ? const Border(bottom: BorderSide(color: P.purpleLine)) : null,
         title: _title(),
         actions: [
+          if (!local && onlyDetails(s))
+            IconButton(key: const Key('connection-details-open'), tooltip: 'Connection details', icon: const Icon(Icons.info_outline), onPressed: () => showConnectionDetails(context, s)),
           IconButton(tooltip: 'Paste', icon: const Icon(Icons.content_paste), onPressed: () => pasteInto(context, s)),
           if (s.exitCode == null)
             IconButton(
@@ -165,7 +167,7 @@ class _TerminalPageState extends State<TerminalPage> {
       ),
       body: Column(children: [
         if (s.agentKeys == AgentKeys.none || s.agentKeys == AgentKeys.unreachable) _KeysCard(session: s),
-        SessionNote(session: s, st: widget.st),
+        SessionNote(session: s, st: widget.st, detailsElsewhere: true),
         LinkNote(session: s, onReconnect: _reconnect),
         Expanded(
           child: TermView(

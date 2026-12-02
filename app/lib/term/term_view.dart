@@ -293,14 +293,31 @@ class TermViewState extends State<TermView> {
 
   /// Takes the keyboard focus and shows the soft keyboard. When the hidden
   /// field already has the focus but the keyboard was put away (Back, or
-  /// its own hide key), asking for the focus again does nothing, so the
-  /// keyboard is asked for directly.
+  /// its own hide key), asking for the focus again does nothing, and
+  /// showing the keyboard alone is not enough: Android may have retired
+  /// the field's input connection with it ("inactive InputConnection"),
+  /// and a keyboard shown over that one types into nothing. So the field
+  /// lets go of the focus and takes it again a frame later, which opens a
+  /// new connection and shows the keyboard on it. With the keyboard up,
+  /// nothing is done (a tap must not make it flicker).
   void focus() {
-    if (_textFocus.hasFocus) {
-      SystemChannels.textInput.invokeMethod<void>('TextInput.show');
-    } else {
+    if (!_textFocus.hasFocus) {
       _textFocus.requestFocus();
+      return;
     }
+    if (_keyboardUp) return;
+    _textFocus.unfocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _textFocus.requestFocus();
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  // Whether the soft keyboard (or anything else) covers the bottom of the
+  // window: the window's own insets, which a Scaffold does not take away.
+  bool get _keyboardUp {
+    final v = View.maybeOf(context);
+    return v != null && v.viewInsets.bottom > 0;
   }
 
   // Input goes to the host, and the view back to the live screen.

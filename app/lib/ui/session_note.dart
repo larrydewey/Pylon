@@ -14,10 +14,15 @@ import 'widgets.dart';
 /// once it has ended (the reason, usually), they are shown whole. When
 /// the host refused every key, what to do about it instead (the message
 /// itself a tap away).
+///
+/// With [detailsElsewhere] (the phone's terminal page, whose header has a
+/// Connection details button, [showConnectionDetails]), a live session's
+/// messages are not shown here at all, unless one is a warning.
 class SessionNote extends StatefulWidget {
-  const SessionNote({super.key, required this.session, this.padding = 12, this.st});
+  const SessionNote({super.key, required this.session, this.padding = 12, this.st, this.detailsElsewhere = false});
   final Session session;
   final double padding;
+  final bool detailsElsewhere;
 
   /// For the refusal card's way to "Getting access to a server".
   final AppState? st;
@@ -44,6 +49,7 @@ class _SessionNoteState extends State<SessionNote> {
     }
     final ended = s.exitCode != null;
     final starting = text.startsWith('Connecting') || text.startsWith('Starting');
+    if (widget.detailsElsewhere && onlyDetails(s)) return const SizedBox.shrink();
     final lines = text.split('\n');
     final foldable = !ended && !starting && lines.length > 1;
     final folded = foldable && !open;
@@ -143,3 +149,45 @@ class LinkNote extends StatelessWidget {
         ]),
       );
 }
+
+/// Whether [s]'s messages are only details of a live connection (the
+/// pylond release checked, the protocol session, the host's banner), which
+/// can wait behind a button: not while it starts or once it has ended, not
+/// a refusal, and never a warning, which stays in sight.
+bool onlyDetails(Session s) {
+  final text = s.status.trim();
+  if (text.isEmpty || s.exitCode != null) return false;
+  if (text.startsWith('Connecting') || text.startsWith('Starting')) return false;
+  if (!s.local && s.refusal.isNotEmpty && parseKeyRefusal(s.refusal) != null) return false;
+  return !text.contains('WARNING');
+}
+
+/// The live connection's details ([onlyDetails]), whole, in a sheet of
+/// Pylon's own: control and direction characters shown as codes.
+Future<void> showConnectionDetails(BuildContext context, Session s) => showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: P.surface,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.85),
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('Connection to ${visible(s.host.name, oneLine: true)}', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 12),
+            Flexible(
+              child: Container(
+                width: double.infinity,
+                decoration: BoxDecoration(color: P.ink2, borderRadius: BorderRadius.circular(10), border: Border.all(color: P.line)),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(visible(s.status.trim()), key: const Key('connection-details'), style: const TextStyle(fontSize: 13, color: Color(0xFFE6CFCF), height: 1.4)),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Align(alignment: Alignment.centerRight, child: TextButton(onPressed: () => Navigator.pop(c), child: const Text('Close'))),
+          ]),
+        ),
+      ),
+    );
