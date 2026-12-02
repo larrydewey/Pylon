@@ -164,11 +164,24 @@ void main() {
     await tester.pump(const Duration(seconds: 61));
   });
 
-  testWidgets('a program taking the mouse keeps its taps; Ctrl+click is Pylon\'s', (tester) async {
+  testWidgets('a program taking the mouse: a tap on a link is Pylon\'s, other taps are its; a mouse needs Ctrl', (tester) async {
     final (sent, opened) = await pump(tester, text(24, 80, ['https://example.com'], modes: 3 | click | sgr));
-    await tester.tapAt(cellAt(tester, 3, 0));
+    await tester.tapAt(cellAt(tester, 30, 0));
     await tester.pumpAndSettle();
     expect(find.byType(BottomSheet), findsNothing);
+    expect(sent.map(String.fromCharCodes), ['\x1b[<0;31;1M', '\x1b[<0;31;1m'], reason: 'off the link, a tap is a click');
+    sent.clear();
+
+    await tester.tapAt(cellAt(tester, 3, 0));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsOneWidget, reason: 'on a phone there is no Ctrl+click');
+    expect(sent, isEmpty, reason: 'the tap is not reported');
+    await tester.tap(find.byKey(const Key('link-cancel')));
+    await tester.pumpAndSettle();
+
+    await tester.tapAt(cellAt(tester, 3, 0), kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing, reason: 'a plain click is the program\'s');
     expect(sent.map(String.fromCharCodes), ['\x1b[<0;4;1M', '\x1b[<0;4;1m']);
     sent.clear();
 

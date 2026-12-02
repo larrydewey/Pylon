@@ -1323,9 +1323,10 @@ emulator). Within the emulator:
 - **Links.** Web addresses written on screen (plain text beginning
   `http://` or `https://`) are found by the app in the cells the
   emulator computed, a full row going on into the next, and underlined.
-  A tap or click on one (Ctrl+click while the program asks for mouse
-  reports, whose taps stay its own), or Open on a selection that is one,
-  never opens it: it shows a sheet of Pylon's own with the site on a
+  A tap on one (never reported to a program that asks for mouse
+  reports: a tap on a link is Pylon's, taps elsewhere stay the
+  program's), a click (Ctrl+click while the program asks for mouse
+  reports), or Open on a selection that is one, never opens it: it shows a sheet of Pylon's own with the site on a
   line of its own and the whole address exactly as it would open, in
   ASCII only (a name's labels beyond ASCII in their `xn--` form, other
   such characters percent-encoded), and names what may mislead: a user

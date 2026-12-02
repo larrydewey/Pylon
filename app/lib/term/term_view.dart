@@ -56,9 +56,10 @@ class Palette {
 /// principal copies it), selects all, or keeps it to the pane (tmux's
 /// split lines and the panes beside it left out; [paneOnly]).
 ///
-/// Web addresses on screen ([findLinks]) are underlined faintly. A tap or
-/// click on one, while the program has not asked for mouse reports (and a
-/// Ctrl+click while it has), shows where it goes and asks before opening it
+/// Web addresses on screen ([findLinks]) are underlined faintly. A tap on
+/// one (never sent to a program that takes the mouse: it is Pylon's), a
+/// click while the program has not asked for mouse reports, or a
+/// Ctrl+click while it has, shows where it goes and asks before opening it
 /// in the browser ([showLinkSheet]); so does Open on a selection that is
 /// one. A tap is never enough to open a link.
 ///
@@ -138,9 +139,9 @@ class TermViewState extends State<TermView> {
 
   bool get _mouseOn => widget.mouse && widget.screen.mouseTrack != 0;
 
-  // The links on the screen shown (found once per screen), whether a
-  // Ctrl+click on one is under way (kept from the program while it asks
-  // for the mouse), and whether the mouse is over one.
+  // The links on the screen shown (found once per screen), whether a tap
+  // or Ctrl+click on one is under way (kept from the program while it
+  // asks for the mouse), and whether the mouse is over one.
   Screen? _linksOf;
   List<Link> _links = const [];
   bool _linkClick = false, _overLink = false;
@@ -408,7 +409,7 @@ class TermViewState extends State<TermView> {
     }
     _touches[e.pointer] = e.localPosition;
     if (_touches.length == 1) {
-      _selMade = false;
+      _selMade = _linkClick = false;
       _arm?.cancel();
       _long?.cancel();
       // With a selection up, a tap clears it and its handles move it.
@@ -520,7 +521,12 @@ class TermViewState extends State<TermView> {
     if (pressed) {
       _report(MouseEncoder.left, _last, release: true);
     } else if (!spent && !cancel) {
-      _click(MouseEncoder.left, _downCell);
+      // A tap on a link is Pylon's: its sheet, not a click.
+      if (_linkUnder(_downAt) != null) {
+        _linkClick = true;
+      } else {
+        _click(MouseEncoder.left, _downCell);
+      }
     }
   }
 
@@ -688,7 +694,8 @@ class TermViewState extends State<TermView> {
           _linkClick = false;
           if (_selMade) return; // the long press that made the selection
           if (_selA != null) return clearSelection();
-          // A link, unless the program takes the mouse (then only Ctrl+click).
+          // A link, unless the program takes the mouse (then a touch's tap
+          // or a Ctrl+click, marked as the pointer went up or down).
           final link = !mouse || linkClick ? _linkUnder(d.localPosition) : null;
           if (link != null) return _openLink(link.text);
           focus();
