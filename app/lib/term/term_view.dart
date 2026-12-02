@@ -254,6 +254,15 @@ class TermViewState extends State<TermView> {
     await copySensitive(t);
   }
 
+  // The clipboard into the terminal, as the page's Paste does (asked first
+  // when it holds lines the program isn't expecting): the selection goes,
+  // the keyboard stays.
+  Future<void> _paste() async {
+    clearSelection();
+    final t = (await Clipboard.getData(Clipboard.kTextPlain))?.text ?? '';
+    if (t.isNotEmpty) widget.onPaste?.call(t);
+  }
+
   void _selectAll() {
     final s = _shown;
     if (s == null) return;
@@ -627,6 +636,7 @@ class TermViewState extends State<TermView> {
             scrollDirection: Axis.horizontal,
             child: Row(mainAxisSize: MainAxisSize.min, children: [
               act('sel-copy', 'Copy', _copy, icon: Icons.copy),
+              if (widget.onPaste != null) act('sel-paste', 'Paste', _paste, icon: Icons.content_paste),
               if (_selectedLink case final l?) act('sel-open', 'Open', () => _openLink(l), icon: Icons.open_in_new),
               act('sel-all', 'All', _selectAll),
               Semantics(
@@ -738,40 +748,16 @@ class TermViewState extends State<TermView> {
           },
           child: Stack(children: [
             Positioned.fill(child: Container(color: P.ink2, padding: const EdgeInsets.fromLTRB(8, 4, 8, 4), child: CustomPaint(painter: _ScreenPainter(shown, cell, widget.fontSize, widget.cursor, sel, paneOnly ? _pane : null, links)))),
-            if (sel != null) ...[
-              _handleFor(true, _clip(sel.$1), cell),
-              _handleFor(false, _clip(sel.$2), cell),
-              _selectionBar(sel, cell, c.maxHeight),
-            ],
-            if (_offset > 0)
-              Positioned(
-                right: 12,
-                bottom: 12,
-                child: Semantics(
-                  label: 'Back to the live screen',
-                  button: true,
-                  child: Material(
-                    color: P.surface,
-                    shape: const StadiumBorder(side: BorderSide(color: P.tealLine)),
-                    child: InkWell(
-                      key: const Key('to-live'),
-                      customBorder: const StadiumBorder(),
-                      onTap: toLive,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                        child: Row(mainAxisSize: MainAxisSize.min, children: [
-                          Text('$_offset ↑', style: const TextStyle(fontFamily: mono, fontSize: 12, color: P.muted)),
-                          const SizedBox(width: 6),
-                          const Icon(Icons.arrow_downward, size: 16, color: P.tealText),
-                        ]),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
             // Typed text arrives here (soft keyboards): sent at once and
-            // cleared, with suggestions and learning off (SPEC 15).
+            // cleared, with suggestions and learning off (SPEC 15). Keyed
+            // and kept right under the screen, ahead of what comes and goes
+            // (a selection's handles and bar, the way back to the live
+            // screen): unkeyed after them, a selection appearing took its
+            // place, the field was rebuilt, its input connection closed and
+            // the keyboard went away with the focus still on it, so what
+            // was typed next went nowhere.
             Positioned(
+              key: const ValueKey('term-input'),
               left: 0,
               bottom: 0,
               width: 1,
@@ -811,6 +797,37 @@ class TermViewState extends State<TermView> {
                 ),
               ),
             ),
+            if (sel != null) ...[
+              _handleFor(true, _clip(sel.$1), cell),
+              _handleFor(false, _clip(sel.$2), cell),
+              _selectionBar(sel, cell, c.maxHeight),
+            ],
+            if (_offset > 0)
+              Positioned(
+                right: 12,
+                bottom: 12,
+                child: Semantics(
+                  label: 'Back to the live screen',
+                  button: true,
+                  child: Material(
+                    color: P.surface,
+                    shape: const StadiumBorder(side: BorderSide(color: P.tealLine)),
+                    child: InkWell(
+                      key: const Key('to-live'),
+                      customBorder: const StadiumBorder(),
+                      onTap: toLive,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          Text('$_offset ↑', style: const TextStyle(fontFamily: mono, fontSize: 12, color: P.muted)),
+                          const SizedBox(width: 6),
+                          const Icon(Icons.arrow_downward, size: 16, color: P.tealText),
+                        ]),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
           ]),
         ),
         ),

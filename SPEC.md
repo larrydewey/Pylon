@@ -1311,7 +1311,9 @@ emulator). Within the emulator:
 - **Selection.** A long press selects what is on screen, in Pylon itself:
   the word under the finger, extended by a drag before letting go, its
   ends moved by handles. Copy puts it on the clipboard with no prompt
-  (the principal copies it). It keeps to the pane it began in, bounded
+  (the principal copies it); Paste beside it pastes the clipboard as the
+  Paste button does (asked first as below). Selecting leaves the keyboard
+  up. It keeps to the pane it began in, bounded
   by the line drawing a multiplexer splits panes with, unless that is
   turned off.
 - **No read-back.** DECRQSS, title reporting (`CSI 21 t`), font and
