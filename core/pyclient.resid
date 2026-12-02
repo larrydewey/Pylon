@@ -241,7 +241,20 @@ Int remote_at(List(Fwd) fs, Int port, Int i) {
 // the start for an attach, else asked with LIST once the shell has
 // spoken (pylond lists the newest terminal first); asks, asked: how many
 // times and when last (at most 5, 3 s apart).
-pub type Sh = { Link l; Int sid; Int rows; Int cols; Bool in_eof; Keys k; Int rebind; Rk rk; App app; Watch w; Int session; Int asks; Int asked; };
+//
+// held: keystrokes read but not yet sent, waiting for the stream's window
+// (a paste larger than it, a link that went quiet). Standard input is read
+// whenever it is ready and held is below held_max(), whatever the window,
+// so the app's frames (a resize, the next keys) are never left unread: a
+// loop that polled it while the window was full and then read nothing
+// found it ready again at once, spun a core, and took no input at all
+// until acknowledgments came (Android killed the app for it). With held
+// full, standard input leaves the poll and the loop sleeps on the link.
+// fin: the stream's end has been sent (after the last held byte).
+pub type Sh = { Link l; Int sid; Int rows; Int cols; Bool in_eof; Keys k; Int rebind; Rk rk; App app; Watch w; Int session; Int asks; Int asked; List(Int) held; Bool fin; };
+
+// Keystrokes held at most while the window is full (SPEC 9.4).
+Int held_max() { return 65536; }
 
 @requires(network, declassify, terminal, clock(readonly))
 pub Int pylon_shell(Sh h, List(Fwd) fs) {
@@ -265,7 +278,7 @@ pub Int pylon_shell(Sh h, List(Fwd) fs) {
     Link l0 = if (ask) { ask_sessions(l0a, session_nonce(), now) } else { l0a };
     List(Int) lfd = listen_fds(fs, 0, []);
     List(Int) sfds = stream_fds(l0.streams, 0, []);
-    List(Int) kb = if (h.in_eof) { [] } else { [0] };
+    List(Int) kb = if (h.in_eof || h.held.len() >= held_max()) { [] } else { [0] };
     List(Int) fds = [l0.udp].concat(kb).concat(lfd).concat(sfds);
     List(Int) ready = resid_tcp_poll(fds, ones(fds.len(), []), wait_ms(h.k, now));
     Int t = clock.monotonic_ns();
@@ -274,12 +287,17 @@ pub Int pylon_shell(Sh h, List(Fwd) fs) {
     _ = if (h.app.on) { app_link(kp) } else { say_link(kp) };
     if (kp.ev == 3) { _ = say_gone(kp.note, sess, h.app.on); return 255; }
     Drained g = Drained {.l = kp.l, .other = []};
-    Bool key = !h.in_eof && ready.len() > 1 && (ready[1] & 1) != 0;
-    Int rm = room(g.l, h.sid);
-    List(Int) raw_in = if (key && rm > 0) { resid_read_some(if (rm < 4096) { rm } else { 4096 }) } else { [] };
+    Bool key = kb.len() > 0 && ready.len() > 1 && (ready[1] & 1) != 0;
+    List(Int) raw_in = if (key) { resid_read_some(4096) } else { [] };
     AppIn ai = if (h.app.on) { app_parse(h.app.buf.concat(raw_in), [], 0, 0) } else { AppIn {.keys = raw_in, .rows = 0, .cols = 0, .rest = []} };
-    List(Int) got = ai.keys;
-    Bool now_eof = h.in_eof || (key && rm > 0 && raw_in.len() == 0);
+    // What the window takes now (less what waits for the next tick); the
+    // rest is held for the acknowledgments to make room.
+    List(Int) all = h.held.concat(ai.keys);
+    Int rm0 = room(g.l, h.sid) - h.k.pending.len();
+    Int rm = if (rm0 < 0) { 0 } else { if (rm0 < all.len()) { rm0 } else { all.len() } };
+    List(Int) got = all[0..rm];
+    List(Int) held = all[rm..all.len()];
+    Bool now_eof = h.in_eof || (key && raw_in.len() == 0);
     // Keys: at once, or on the next tick.
     Link l1 = if (!h.k.on && got.len() > 0) { push_bytes(g.l, h.sid, got, t) } else { g.l };
     Bool idle = h.k.pending.len() == 0 && t >= h.k.until;
@@ -291,8 +309,10 @@ pub Int pylon_shell(Sh h, List(Fwd) fs) {
         if (due) { send_frame(l1, [6].concat(random_bytes(13)), t) } else { l1 } };
     Int nxt = if (t - k1.next > 5 * tick_ns()) { t + tick_ns() } else { k1.next + tick_ns() };
     Keys k2 = if (due) { Keys {.on = true, .next = nxt, .until = k1.until, .pending = []} } else { k1 };
-    Link l3 = if (now_eof && !h.in_eof) { push_eof(push_bytes(l2, h.sid, k2.pending, t), h.sid, -1, t) } else { l2 };
-    Keys k3 = if (now_eof && !h.in_eof) { keys_new(false) } else { k2 };
+    // The end, once standard input has ended and nothing is held.
+    Bool fin = now_eof && !h.fin && held.len() == 0;
+    Link l3 = if (fin) { push_eof(push_bytes(l2, h.sid, k2.pending, t), h.sid, -1, t) } else { l2 };
+    Keys k3 = if (fin) { keys_new(false) } else { k2 };
     // Forwards beside the terminal.
     Int at = 1 + kb.len();
     Link l4 = retransmit(read_streams(accept_into(l3, fs, ready, at, 0, t), sfds, ready, at + fs.len(), 0, t), 0, t);
@@ -304,7 +324,8 @@ pub Int pylon_shell(Sh h, List(Fwd) fs) {
     Link l6 = if (move) { rebind(l5) } else { l5 };
     return pylon_shell(Sh {.l = l6, .sid = h.sid, .rows = if (changed) { nr } else { h.rows }, .cols = if (changed) { nc } else { h.cols },
         .in_eof = now_eof, .k = k3, .rebind = if (move) { 0 } else { h.rebind }, .rk = kp.rk, .app = App {.on = h.app.on, .buf = ai.rest},
-        .w = kp.w, .session = sess, .asks = if (ask) { h.asks + 1 } else { h.asks }, .asked = if (ask) { now } else { h.asked }}, fs);
+        .w = kp.w, .session = sess, .asks = if (ask) { h.asks + 1 } else { h.asks }, .asked = if (ask) { now } else { h.asked },
+        .held = held, .fin = h.fin || fin}, fs);
 }
 
 Int session_nonce() { return 7000; }

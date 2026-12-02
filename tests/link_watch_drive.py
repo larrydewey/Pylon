@@ -12,6 +12,12 @@ and freezes the session daemon (SIGSTOP) to silence the link:
   2. silent past the limit: frame 6, state 2 (gone), pylon exits 255 and
      names the session (frame 10 gave its id);
   3. `--session ID` from a new client picks the same shell up again.
+
+Between 1 and 2, a paste larger than the stream's window (and the keys
+the client holds beyond it) into a silent link: the client must sleep,
+not spin (it once polled standard input without reading it, at 100% of a
+core, and Android killed the app), and a resize sent meanwhile must still
+apply; back, every byte arrives.
 """
 import os
 import select
@@ -19,6 +25,7 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -40,6 +47,27 @@ def freeze(on):
             os.kill(pid, signal.SIGSTOP if on else signal.SIGCONT)
         except ProcessLookupError:
             pass
+
+
+def cpu_secs(pid):
+    # The process and every process under it (the link runs in a child).
+    stats = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+                stats[int(d)] = (int(fields[1]), int(fields[11]) + int(fields[12]))
+            except OSError:
+                pass
+    tree, more = {pid}, True
+    while more:
+        more = False
+        for p, (pp, _) in stats.items():
+            if pp in tree and p not in tree:
+                tree.add(p)
+                more = True
+    return sum(stats[p][1] for p in tree if p in stats) / os.sysconf("SC_CLK_TCK")
 
 
 class App:
@@ -113,6 +141,36 @@ def main():
     if not back.startswith("Reconnected after"):
         raise SystemExit(f"reconnected note: {back!r}")
     a.pump(lambda: b"watch-3" in a.out, 10, "the keys typed while it was quiet")
+
+    # 1b. A paste larger than the window into a silent link.
+    a.send(1, b"stty -echo; head -c 400000 | wc -c; stty size; stty echo\r")
+    time.sleep(1)
+    freeze(True)
+    # In frames of 1000 bytes, as the app sends keys; then a resize while
+    # the window is still full, which the client must read and apply
+    # rather than leave unread in a poll that never sleeps.
+    line = b"a" * 99 + b"\n"
+
+    def paste():
+        for _ in range(400):
+            a.send(1, line * 10)
+    sender = threading.Thread(target=paste, daemon=True)
+    sender.start()
+    time.sleep(2)
+    # More input while the window is over full: a resize.
+    resizer = threading.Thread(target=a.send, args=(2, struct.pack(">HH", 31, 97)), daemon=True)
+    resizer.start()
+    time.sleep(0.5)
+    cpu0 = cpu_secs(a.p.pid)
+    time.sleep(4)
+    used = cpu_secs(a.p.pid) - cpu0
+    if used > 1.0:
+        freeze(False)
+        raise SystemExit(f"pylon --app used {used:.2f} s of CPU in 4 s with its window full: it spins")
+    freeze(False)
+    a.pump(lambda: b"400000" in a.out, 60, "the whole paste")
+    a.pump(lambda: b"31 97" in a.out, 20, "the resize sent while the window was full")
+    sender.join(5)
 
     # 2. Silent past the limit (20 s here, 15 minutes otherwise): gone.
     freeze(True)
