@@ -251,7 +251,10 @@ Int remote_at(List(Fwd) fs, Int port, Int i) {
 // until acknowledgments came (Android killed the app for it). With held
 // full, standard input leaves the poll and the loop sleeps on the link.
 // fin: the stream's end has been sent (after the last held byte).
-pub type Sh = { Link l; Int sid; Int rows; Int cols; Bool in_eof; Keys k; Int rebind; Rk rk; App app; Watch w; Int session; Int asks; Int asked; List(Int) held; Bool fin; };
+//
+// rs_until, rs_next: the size is sent again until rs_until, next at
+// rs_next (after a resize or the link coming back; see pylon_shell).
+pub type Sh = { Link l; Int sid; Int rows; Int cols; Bool in_eof; Keys k; Int rebind; Rk rk; App app; Watch w; Int session; Int asks; Int asked; List(Int) held; Bool fin; Int rs_until; Int rs_next; };
 
 // Keystrokes held at most while the window is full (SPEC 9.4).
 Int held_max() { return 65536; }
@@ -319,13 +322,23 @@ pub Int pylon_shell(Sh h, List(Fwd) fs) {
     Int nc = if (h.app.on) { if (ai.cols > 0) { ai.cols } else { h.cols } } else { resid_term_cols() };
     Int nr = if (h.app.on) { if (ai.rows > 0) { ai.rows } else { h.rows } } else { resid_term_rows() };
     Bool changed = nc > 0 && nr > 0 && (nc != h.cols || nr != h.rows);
-    Link l5 = keepalive(if (changed) { resize(l4, h.sid, nr, nc, t) } else { l4 }, t);
+    // A resize is two datagrams, never retransmitted: one sent into a
+    // quiet link (the host asleep, a tunnel) or into a daemon still
+    // catching up after one (its socket's buffer full of what it missed)
+    // is lost for good, and the shell keeps the old size. So the size goes
+    // again every half second for 10 s after it changed or the link came
+    // back (the same size again changes nothing on the host).
+    Bool burst = changed || kp.ev == 2;
+    Int rs_until = if (burst) { t + 10000000000 } else { h.rs_until };
+    Bool again = !changed && t < rs_until && t >= h.rs_next && h.rows > 0 && h.cols > 0;
+    Int rs_next = if (changed || again) { t + 500000000 } else { h.rs_next };
+    Link l5 = keepalive(if (changed) { resize(l4, h.sid, nr, nc, t) } else { if (again) { resize(l4, h.sid, h.rows, h.cols, t) } else { l4 } }, t);
     Bool move = h.rebind > 0 && l5.tx_ctr >= h.rebind;
     Link l6 = if (move) { rebind(l5) } else { l5 };
     return pylon_shell(Sh {.l = l6, .sid = h.sid, .rows = if (changed) { nr } else { h.rows }, .cols = if (changed) { nc } else { h.cols },
         .in_eof = now_eof, .k = k3, .rebind = if (move) { 0 } else { h.rebind }, .rk = kp.rk, .app = App {.on = h.app.on, .buf = ai.rest},
         .w = kp.w, .session = sess, .asks = if (ask) { h.asks + 1 } else { h.asks }, .asked = if (ask) { now } else { h.asked },
-        .held = held, .fin = h.fin || fin}, fs);
+        .held = held, .fin = h.fin || fin, .rs_until = rs_until, .rs_next = rs_next}, fs);
 }
 
 Int session_nonce() { return 7000; }

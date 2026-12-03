@@ -679,7 +679,7 @@ Int run_pylon(Conn c, Str host, List(Fwd) fs, Str path, Bool shell0, Bool obfusc
         Link l1 = if (pick >= 0) { attach(found.l, pick, rows, cols, clock.monotonic_ns()) } else { open_shell(found.l, rows, cols, clock.monotonic_ns()) };
         _ = if (app) { print_bytes(app_frame(4, [])) } else { resid_term_raw() };
         Int code = pylon_shell(Sh {.l = l1, .sid = l1.next_sid - 2, .rows = rows, .cols = cols, .in_eof = false, .k = keys_new(obfuscate), .rebind = rebind_after, .rk = rk, .app = App {.on = app, .buf = []},
-            .w = watch_new(l1), .session = pick, .asks = 0, .asked = 0, .held = [], .fin = false}, ls);
+            .w = watch_new(l1), .session = pick, .asks = 0, .asked = 0, .held = [], .fin = false, .rs_until = 0, .rs_next = 0}, ls);
         _ = if (app) { false } else { resid_term_restore() };
         return code;
     }

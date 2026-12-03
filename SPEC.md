@@ -1073,7 +1073,8 @@ library lacks.)
 
 Further frames (v1): `SHELL 7 | sid | rows (2) | cols (2)` starts the
 principal's login shell on a pseudo-terminal, `RESIZE 9 | sid | rows |
-cols`, `ATTACH 10 | sid | session (4) | rows | cols` joins a kept
+cols` (unacknowledged, so the client sends the size again every half
+second for 10 s after it changes or the link comes back), `ATTACH 10 | sid | session (4) | rows | cols` joins a kept
 terminal (its first bytes repaint the screen from pylond's emulator),
 `LIST 11 | nonce` / `SESSIONS 12 | nonce | entries`; a terminal's FIN
 carries its exit code. Terminal streams are "external": the link queues
