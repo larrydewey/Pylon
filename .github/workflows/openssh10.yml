@@ -48,7 +48,11 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q lld autoconf libssl-dev zlib1g-dev python3-cryptography
+          sudo apt-get install -y -q lld autoconf libssl-dev zlib1g-dev python3-venv
+          # pyca cryptography with ML-KEM, pinned by hash (Ubuntu's is older).
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install -q --only-binary=:all: --require-hashes -r pylon/tests/requirements.txt
+          "$RUNNER_TEMP/py/bin/python3" -c "from cryptography.hazmat.primitives.asymmetric import mlkem"
           mkdir -p "$RUNNER_TEMP/bin"
           printf '#!/usr/bin/env bash\nexec "%s/resid/build/boot/stage2.bin" "$@"\n' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/bin/residc"
           chmod +x "$RUNNER_TEMP/bin/residc"
@@ -88,8 +92,9 @@ jobs:
         working-directory: pylon
         run: |
           # As root, as the suite is developed (Landlock/seccomp checks of
-          # pylond, the privilege-separated sshd); OpenSSH 10 first on PATH.
-          sudo env "PATH=$OPENSSH/bin:$OPENSSH/sbin:$PATH" bash tests/interop.sh build/pylon 2>&1 | tee "$RUNNER_TEMP/interop.log"
+          # pylond, the privilege-separated sshd); OpenSSH 10 first on PATH,
+          # then the Python with ML-KEM.
+          sudo env "PATH=$OPENSSH/bin:$OPENSSH/sbin:$RUNNER_TEMP/py/bin:$PATH" bash tests/interop.sh build/pylon 2>&1 | tee "$RUNNER_TEMP/interop.log"
           test "${PIPESTATUS[0]}" = 0
           grep -q "^ok   openssh: mlkem768x25519-sha256 only, login works" "$RUNNER_TEMP/interop.log"
 
