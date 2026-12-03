@@ -6,6 +6,7 @@ import 'app_state.dart';
 import 'files_page.dart';
 import 'host_edit_page.dart';
 import 'pin_page.dart';
+import 'sessions_page.dart';
 import 'terminal_page.dart';
 import 'widgets.dart';
 
@@ -62,8 +63,10 @@ class _HostsPageState extends State<HostsPage> {
   Widget _hostCard(BuildContext context, Host h) {
     final st = widget.st;
     final pin = st.pinFor(h);
-    final live = st.sessionFor(h) != null;
+    final open = st.liveFor(h);
+    final live = open.isNotEmpty;
     final pinned = pin != null;
+    final count = open.length > 1 ? ' · ${open.length}' : '';
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Card2(
@@ -78,17 +81,23 @@ class _HostsPageState extends State<HostsPage> {
             Navigator.popUntil(context, (r) => r.isFirst);
             return;
           } else {
-            await Navigator.push(context, MaterialPageRoute(builder: (_) => TerminalPage(st: st, host: h)));
+            // One live session (or none): straight to it (or a new one);
+            // several: which one, or another.
+            final l = st.liveFor(h);
+            final s = l.length < 2 ? null : await pickSession(context, st, h);
+            if (l.length >= 2 && s == null) return;
+            if (!context.mounted) return;
+            await Navigator.push(context, MaterialPageRoute(builder: (_) => TerminalPage(st: st, host: h, session: s)));
           }
           setState(() {});
         },
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
             Expanded(child: Text(h.name, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600))),
-            if (live && st.sessionFor(h)!.linkState == linkReconnecting)
+            if (open.any((s) => s.linkState == linkReconnecting))
               const Chip2('Reconnecting…', fg: P.amber, bg: Color(0xFF3A2C10))
             else if (live)
-              Chip2(h.mode == Mode.pylon ? 'Pylon · roaming' : 'SSH · live')
+              Chip2(h.mode == Mode.pylon ? 'Pylon · roaming$count' : 'SSH · live$count', key: Key('live-${h.name}'))
             else if (!pinned)
               const Chip2('Not pinned', fg: P.amber, bg: Color(0xFF3A2C10))
             else
@@ -102,6 +111,18 @@ class _HostsPageState extends State<HostsPage> {
           else
             const Text("Pylon won't connect until you pin this host's key from a source you trust.", style: TextStyle(fontSize: 13, color: Color(0xFFD9CBAE))),
           Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            // Another shell beside the live one (the desktop opens a tab
+            // for every tap already).
+            if (pinned && live && st.openInTab == null)
+              IconButton(
+                key: Key('new-session-${h.name}'),
+                tooltip: 'New session',
+                icon: const Icon(Icons.add, color: P.muted),
+                onPressed: () async {
+                  await Navigator.push(context, MaterialPageRoute(builder: (_) => TerminalPage(st: st, host: h, session: st.openNew(h, 24, 80))));
+                  setState(() {});
+                },
+              ),
             if (pinned)
               IconButton(
                 tooltip: 'Files',

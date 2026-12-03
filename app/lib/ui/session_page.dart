@@ -7,13 +7,16 @@ import 'prompts.dart';
 import 'widgets.dart';
 
 class SessionPage extends StatelessWidget {
-  const SessionPage({super.key, required this.st, required this.host});
+  const SessionPage({super.key, required this.st, required this.host, this.session});
   final AppState st;
   final Host host;
 
+  /// The session these details are about (a host may have several).
+  final Session? session;
+
   @override
   Widget build(BuildContext context) {
-    final s = st.sessionFor(host);
+    final s = session != null && st.live.contains(session) ? session : null;
     final pin = st.pinFor(host);
     final pylon = host.mode == Mode.pylon;
     return Scaffold(

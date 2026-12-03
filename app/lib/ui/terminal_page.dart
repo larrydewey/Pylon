@@ -12,13 +12,15 @@ import 'session_note.dart';
 import 'session_page.dart';
 import 'widgets.dart';
 
-/// One terminal, full screen (phones and tablets). For the local shell
+/// One terminal, full screen (phones and tablets): [session], or with
+/// none given the host's live session (a new one if it has none). For the local shell
 /// ([Host.local]) it is drawn in purple, "this device", with what the
 /// sandbox keeps out stated under the terminal (SPEC 13).
 class TerminalPage extends StatefulWidget {
-  const TerminalPage({super.key, required this.st, required this.host});
+  const TerminalPage({super.key, required this.st, required this.host, this.session});
   final AppState st;
   final Host host;
+  final Session? session;
 
   @override
   State<TerminalPage> createState() => _TerminalPageState();
@@ -38,7 +40,7 @@ class _TerminalPageState extends State<TerminalPage> {
   @override
   void initState() {
     super.initState();
-    s = widget.st.open(widget.host, 24, 80);
+    s = widget.session ?? widget.st.open(widget.host, 24, 80);
     _listen();
   }
 
@@ -60,9 +62,7 @@ class _TerminalPageState extends State<TerminalPage> {
   // The session ended: connect again in its place (to the same shell
   // when pylond kept it), at the size the terminal has.
   void _reconnect() {
-    final rows = s.screen.rows, cols = s.screen.cols;
-    widget.st.reconnect(s);
-    setState(() => s = widget.st.open(widget.host, rows, cols));
+    setState(() => s = widget.st.again(s, s.screen.rows, s.screen.cols));
     _listen();
   }
 
@@ -103,11 +103,11 @@ class _TerminalPageState extends State<TerminalPage> {
       ]);
     }
     return InkWell(
-      onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => SessionPage(st: widget.st, host: h))),
+      onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => SessionPage(st: widget.st, host: h, session: s))),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         // Always the name the principal gave the host: a title the host
         // sets (OSC 0/2) is the host's word, shown below it, smaller.
-        Text(h.name, key: const Key('header-host'), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+        Text(widget.st.label(s), key: const Key('header-host'), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
         if (s.title.isNotEmpty) RemoteTitle(s.title, key: const Key('header-title')),
         Row(children: [
           Container(width: 7, height: 7, decoration: BoxDecoration(color: ended ? P.red : (quiet ? P.amber : P.teal), shape: BoxShape.circle)),

@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pylon/backend/model.dart';
 import 'package:pylon/theme.dart';
 import 'package:pylon/ui/app_state.dart';
+import 'package:pylon/ui/hosts_page.dart';
 import 'package:pylon/ui/session_note.dart';
 import 'package:pylon/ui/sessions_page.dart';
 import 'package:pylon/ui/terminal_page.dart';
@@ -183,5 +184,86 @@ void main() {
     await tester.pumpWidget(MaterialApp(theme: pylonTheme(), home: Scaffold(body: SessionNote(key: const Key('ended'), session: s))));
     expect(shown(), contains('(more)'));
     expect(find.byKey(const Key('session-note-toggle')), findsNothing);
+  });
+
+  testWidgets('a host keeps several sessions, numbered, each opened on its own', (tester) async {
+    final be = FakeBackend();
+    final st = AppState(be);
+    await st.load();
+    final h = be.hosts[0];
+    final a = st.open(h, 24, 80);
+    expect(st.open(h, 24, 80), same(a), reason: 'open goes back to the live one');
+    final b = st.openNew(h, 24, 80);
+    expect(st.liveFor(h), [a, b]);
+    expect(st.label(a), 'build-01 · 1');
+    expect(st.label(b), 'build-01 · 2');
+
+    // Numbers stay with their sessions; the first free one is reused.
+    st.end(a);
+    expect(st.label(b), 'build-01');
+    final c = st.openNew(h, 24, 80);
+    expect(st.label(b), 'build-01 · 2');
+    expect(st.label(c), 'build-01 · 1');
+
+    // Reconnecting an ended one keeps its number and picks up its shell.
+    b.keptSession = 4;
+    b.linkState = linkGone;
+    b.exitCode = 255;
+    b.changed();
+    final d = st.again(b, 30, 100);
+    expect(be.attached.last, 4);
+    expect(st.label(d), 'build-01 · 2');
+    expect(st.liveFor(h), [c, d]);
+
+    // The sessions page lists both and opens the one tapped.
+    await tester.pumpWidget(sessions(st));
+    expect(find.text('build-01 · 1'), findsOneWidget);
+    expect(find.text('build-01 · 2'), findsOneWidget);
+    await tester.tap(find.text('build-01 · 2'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(find.byKey(const Key('header-host'))).data, 'build-01 · 2');
+    expect(tester.state<State>(find.byType(TerminalPage)).widget, isA<TerminalPage>().having((p) => p.session, 'session', same(d)));
+  });
+
+  testWidgets('the hosts page opens another session, and asks which when there are several', (tester) async {
+    final be = FakeBackend();
+    final st = AppState(be);
+    await st.load();
+    final h = be.hosts[0];
+    await tester.pumpWidget(MaterialApp(theme: pylonTheme(), home: HostsPage(st: st)));
+    expect(find.byKey(const Key('new-session-build-01')), findsNothing, reason: 'none live: a tap connects');
+
+    await tester.tap(find.text('build-01'));
+    await tester.pumpAndSettle();
+    expect(be.opened.length, 1);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('new-session-build-01')));
+    await tester.pumpAndSettle();
+    expect(be.opened.length, 2);
+    expect(tester.widget<Text>(find.byKey(const Key('header-host'))).data, 'build-01 · 2');
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('SSH · live · 2'), findsOneWidget);
+
+    // Two live: a tap asks which.
+    await tester.tap(find.text('build-01'));
+    await tester.pumpAndSettle();
+    expect(find.text('Sessions on build-01'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('pick-1')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(find.byKey(const Key('header-host'))).data, 'build-01 · 1');
+    expect(be.opened.length, 2);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('build-01'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('pick-new')));
+    await tester.pumpAndSettle();
+    expect(be.opened.length, 3);
+    expect(st.liveFor(h).length, 3);
+    expect(tester.widget<Text>(find.byKey(const Key('header-host'))).data, 'build-01 · 3');
   });
 }
