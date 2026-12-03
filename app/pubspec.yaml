@@ -1,7 +1,7 @@
 name: pylon
 description: "Pylon: a security-first terminal (SSH and the Pylon protocol)."
 publish_to: 'none'
-version: 0.4.0+29
+version: 0.4.1+30
 
 environment:
   sdk: ^3.14.0
