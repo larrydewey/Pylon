@@ -659,7 +659,10 @@ Int run_pylon(Conn c, Str host, List(Fwd) fs, Str path, Bool shell0, Bool obfusc
     if (sessions) {
         Listed ls0 = list_sessions(l0, 0, clock.monotonic_ns());
         if (!ls0.ok) { eprintln("pylon: pylond did not list its sessions"); return 1; }
-        if (sessions) { _ = print_sessions(ls0.items, 0); return 0; }
+        // The app reads the list as frame 12: count (4), then for each the
+        // id (4), attached (1), rows (2), cols (2), idle seconds (4), the
+        // title's length (1) and its bytes, as pylond sent them.
+        if (sessions) { _ = if (has_flag(pflags, "app")) { print_bytes(app_frame(12, u32_be(ls0.items.len()).concat(session_bytes(ls0.items, 0, [])))) } else { print_sessions(ls0.items, 0) }; return 0; }
     }
     if (shell) {
         Bool app = has_flag(pflags, "app");
@@ -683,6 +686,15 @@ Int run_pylon(Conn c, Str host, List(Fwd) fs, Str path, Bool shell0, Bool obfusc
     Link done = pylon_forwards(l0, ls, rebind_after, rk, watch_new(l0));
     eprintln("pylon: " + done.err);
     return 1;
+}
+
+List(Int) session_bytes(List(List(Int)) items, Int i, List(Int) acc) {
+    if (i >= items.len()) { return acc; }
+    List(Int) it = items[i];
+    List(Int) title = it[5..it.len()];
+    List(Int) t = if (title.len() > 255) { title[0..255] } else { title };
+    List(Int) one = u32_be(it[0]).concat([it[1] & 1, (it[2] >> 8) & 255, it[2] & 255, (it[3] >> 8) & 255, it[3] & 255]).concat(u32_be(it[4])).concat([t.len()]).concat(t);
+    return session_bytes(items, i + 1, acc.concat(one));
 }
 
 List(Fwd) parse_fwds(List(Str) specs, Int i, List(Fwd) acc) {

@@ -13,6 +13,7 @@ session.
 import os
 import pty
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -40,6 +41,22 @@ def main():
     listed = subprocess.run(base[:-1] + ["--sessions", base[-1]], capture_output=True, text=True, timeout=60)
     if "attached" not in listed.stdout and "detached" not in listed.stdout:
         raise SystemExit(f"no session listed: {listed.stdout!r} {listed.stderr!r}")
+    # The app's form: one frame 12 (count, then id, attached, rows, cols,
+    # idle seconds, title) and nothing else on standard output.
+    framed = subprocess.run(base[:-1] + ["--app", "--sessions", base[-1]], capture_output=True, timeout=60)
+    out = framed.stdout
+    if len(out) < 9 or out[0] != 12 or struct.unpack(">I", out[1:5])[0] != len(out) - 5:
+        raise SystemExit(f"--app --sessions: not one frame 12: {out!r} {framed.stderr!r}")
+    count = struct.unpack(">I", out[5:9])[0]
+    ids, at = [], 9
+    for _ in range(count):
+        sid = struct.unpack(">I", out[at:at + 4])[0]
+        rows, cols = struct.unpack(">HH", out[at + 5:at + 9])
+        tl = out[at + 13]
+        ids.append((sid, rows, cols))
+        at += 14 + tl
+    if at != len(out) or not any(r == 30 and c == 100 for _, r, c in ids):
+        raise SystemExit(f"--app --sessions: {ids!r} from {out!r}")
     pid2, fd2 = start(base[:-1] + ["--attach", base[-1]])
     read_until(fd2, b"screen-42")
     os.write(fd2, b"echo got-$MARK\r")
