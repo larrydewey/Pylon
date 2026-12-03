@@ -131,7 +131,7 @@ Future<bool> confirmDisconnect(BuildContext context, Session s) async {
   final what = s.local
       ? 'The local shell and everything running in it end.'
       : pylon
-          ? 'pylond keeps the session on ${s.host.name}, running: connect again to resume it. To end it, exit its shell.'
+          ? 'pylond keeps the session on ${s.host.name}, running: pick it up again from Sessions, from here or another device. To end it, exit its shell.'
           : 'The shell on ${s.host.name}, and what runs in it in the foreground, ends with the connection.';
   final ok = await showModalBottomSheet<bool>(
     context: context,

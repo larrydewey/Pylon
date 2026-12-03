@@ -4,6 +4,7 @@ import '../backend/model.dart';
 import '../theme.dart';
 import 'app_state.dart';
 import 'files_page.dart';
+import 'forwards_page.dart';
 import 'host_edit_page.dart';
 import 'pin_page.dart';
 import 'sessions_page.dart';
@@ -122,6 +123,13 @@ class _HostsPageState extends State<HostsPage> {
                   await Navigator.push(context, MaterialPageRoute(builder: (_) => TerminalPage(st: st, host: h, session: st.openNew(h, 24, 80))));
                   setState(() {});
                 },
+              ),
+            if (pinned)
+              IconButton(
+                key: Key('forwards-${h.name}'),
+                tooltip: 'Forwards',
+                icon: Icon(Icons.swap_horiz, color: st.forwarding[h]?.exitCode == null && st.forwarding[h] != null ? P.tealText : P.muted),
+                onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => ForwardsPage(st: st, host: h))),
               ),
             if (pinned)
               IconButton(

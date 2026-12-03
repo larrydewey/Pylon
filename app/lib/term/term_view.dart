@@ -67,7 +67,7 @@ class Palette {
 /// method has somewhere to type into; keys it does not turn into text
 /// (Enter, arrows, Ctrl and Alt chords) bubble up to this view first.
 class TermView extends StatefulWidget {
-  const TermView({super.key, required this.screen, required this.onInput, required this.onResize, this.fontSize = 13, this.ctrl = false, this.alt = false, this.onModsUsed, this.autofocus = false, this.onFocused, this.cursor = P.teal, this.reserved, this.scrollback, this.mouse = true, this.onPaste});
+  const TermView({super.key, required this.screen, required this.onInput, required this.onResize, this.fontSize = 13, this.ctrl = false, this.alt = false, this.onModsUsed, this.autofocus = false, this.onFocused, this.cursor = P.teal, this.reserved, this.scrollback, this.mouse = true, this.onPaste, this.onFontSize});
 
   final Screen screen;
 
@@ -84,6 +84,10 @@ class TermView extends StatefulWidget {
   /// it such text is sent as a bracketed paste when the program asked for
   /// one, else with its controls dropped.
   final void Function(String text)? onPaste;
+
+  /// A pinch (two fingers apart or together) asks for this font size;
+  /// null: pinching does nothing.
+  final void Function(double size)? onFontSize;
   final void Function(int rows, int cols) onResize;
   final double fontSize;
   final bool ctrl, alt;
@@ -129,6 +133,18 @@ class TermViewState extends State<TermView> {
   // whether it is spent (a long press, or a second finger came); the part
   // of a line the wheel has moved; and the mouse's button held.
   final _touches = <int, Offset>{};
+
+  // A pinch: the fingers' distance and the font size when the second
+  // finger came down, and whether they have moved apart or together
+  // enough to be a pinch rather than a two-finger scroll.
+  double? _pinch0;
+  double _font0 = 13;
+  bool _pinching = false;
+
+  double get _spread {
+    final p = _touches.values.toList();
+    return p.length < 2 ? 0 : (p[0] - p[1]).distance;
+  }
   Offset _downAt = Offset.zero;
   (int, int) _downCell = (0, 0), _last = (0, 0);
   bool _pressed = false, _spent = false, _armed = false, _swiping = false;
@@ -434,6 +450,11 @@ class TermViewState extends State<TermView> {
       return;
     }
     _touches[e.pointer] = e.localPosition;
+    if (_touches.length == 2 && widget.onFontSize != null) {
+      _pinch0 = _spread;
+      _font0 = widget.fontSize;
+      _pinching = false;
+    }
     if (_touches.length == 1) {
       _selMade = _linkClick = false;
       _arm?.cancel();
@@ -481,6 +502,20 @@ class TermViewState extends State<TermView> {
     }
     if (!_touches.containsKey(e.pointer)) return;
     _touches[e.pointer] = e.localPosition;
+    final p0 = _pinch0;
+    if (_touches.length == 2 && p0 != null && p0 > 0) {
+      final d = _spread;
+      if (!_pinching && (d - p0).abs() > 24) {
+        _pinching = true;
+        _arm?.cancel();
+        _long?.cancel();
+        _spent = true;
+      }
+      if (_pinching) {
+        widget.onFontSize?.call(_font0 * d / p0);
+        return;
+      }
+    }
     if (_selDragging && _touches.length == 1) {
       _extend(at);
       return;
@@ -536,7 +571,12 @@ class TermViewState extends State<TermView> {
       _pressed = false;
       return;
     }
-    if (_touches.remove(e.pointer) == null || _touches.isNotEmpty) return;
+    final had = _touches.remove(e.pointer) != null;
+    if (_touches.length < 2) {
+      _pinch0 = null;
+      _pinching = false;
+    }
+    if (!had || _touches.isNotEmpty) return;
     _selDragging = false;
     _arm?.cancel();
     _long?.cancel();
@@ -738,7 +778,7 @@ class TermViewState extends State<TermView> {
         onVerticalDragUpdate: mouse || sel != null
             ? null
             : (d) {
-                if (_selA == null) _dragBy(d.delta.dy, cell.height);
+                if (_selA == null && !_pinching) _dragBy(d.delta.dy, cell.height);
               },
         child: Focus(
           focusNode: _focus,

@@ -7,9 +7,11 @@ import '../backend/select.dart';
 import '../term/term_view.dart';
 import '../theme.dart';
 import 'app_state.dart';
+import 'extra_keys.dart';
 import 'prompts.dart';
 import 'session_note.dart';
 import 'session_page.dart';
+import 'snippets_page.dart';
 import 'widgets.dart';
 
 /// One terminal, full screen (phones and tablets): [session], or with
@@ -42,10 +44,18 @@ class _TerminalPageState extends State<TerminalPage> {
     super.initState();
     s = widget.session ?? widget.st.open(widget.host, 24, 80);
     _listen();
+    // The font size and the keys row are the app's: a pinch or a change
+    // in Settings redraws this page.
+    widget.st.addListener(_stChanged);
+  }
+
+  void _stChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    widget.st.removeListener(_stChanged);
     sub?.cancel();
     super.dispose();
   }
@@ -66,31 +76,143 @@ class _TerminalPageState extends State<TerminalPage> {
     _listen();
   }
 
-  Widget _key(String label, List<int> bytes, {bool latched = false, VoidCallback? onTap, IconData? icon}) => Expanded(
-        child: Padding(
-          padding: const EdgeInsets.all(3),
-          child: SizedBox(
-            height: 44,
-            child: OutlinedButton(
-              style: OutlinedButton.styleFrom(
-                padding: EdgeInsets.zero,
-                minimumSize: const Size(0, 44),
-                backgroundColor: latched ? (local ? P.purpleLine : P.tealDeep) : (local ? P.localKey : P.surface),
-                side: BorderSide(color: latched ? (local ? P.purple : P.tealLine) : (local ? P.purpleLine : P.line)),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-              ),
-              onPressed: onTap ??
-                  () {
-                    s.input(bytes);
-                    view.currentState?.focus();
-                  },
-              child: icon != null
-                  ? Icon(icon, size: 20, semanticLabel: label, color: latched ? (local ? P.purple : P.tealText) : (local ? P.localText : P.text))
-                  : Text(label, style: TextStyle(fontFamily: mono, fontSize: 13, color: latched ? (local ? P.purple : P.tealText) : (local ? P.localText : P.text))),
-            ),
+  // One key of the row: [onTap] for Ctrl, Alt and the mouse switch, else
+  // what [k] sends.
+  Widget _key(String label, {ExtraKey? k, bool latched = false, VoidCallback? onTap, IconData? icon, String? spoken, double? width}) {
+    final b = Padding(
+      padding: const EdgeInsets.all(3),
+      child: SizedBox(
+        height: 44,
+        child: OutlinedButton(
+          style: OutlinedButton.styleFrom(
+            padding: EdgeInsets.zero,
+            minimumSize: const Size(0, 44),
+            backgroundColor: latched ? (local ? P.purpleLine : P.tealDeep) : (local ? P.localKey : P.surface),
+            side: BorderSide(color: latched ? (local ? P.purple : P.tealLine) : (local ? P.purpleLine : P.line)),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
           ),
+          onPressed: onTap ??
+              () {
+                s.input(k!.bytes(ctrl: ctrl, alt: alt, appCursor: s.screen.appCursor));
+                if (ctrl || alt) setState(() => ctrl = alt = false);
+                view.currentState?.focus();
+              },
+          child: icon != null
+              ? Icon(icon, size: 20, semanticLabel: label, color: latched ? (local ? P.purple : P.tealText) : (local ? P.localText : P.text))
+              : Semantics(
+                  label: spoken,
+                  excludeSemantics: spoken != null,
+                  child: Text(label, style: TextStyle(fontFamily: mono, fontSize: 13, color: latched ? (local ? P.purple : P.tealText) : (local ? P.localText : P.text))),
+                ),
         ),
-      );
+      ),
+    );
+    return width == null ? Expanded(child: b) : SizedBox(width: width, child: b);
+  }
+
+  // The row as the principal set it up (Settings, Keys row); past nine
+  // keys it scrolls sideways.
+  Widget _keysRow() {
+    final ids = widget.st.keysRow;
+    final scroll = ids.length + (s.screen.mouseTrack != 0 ? 1 : 0) > 9;
+    final w = scroll ? 52.0 : null;
+    final keys = <Widget>[
+      for (final id in ids)
+        if (extraKey(id) case final k?)
+          k.id == 'ctrl'
+              ? _key(k.label, latched: ctrl, onTap: () => setState(() => ctrl = !ctrl), width: w)
+              : k.id == 'alt'
+                  ? _key(k.label, latched: alt, onTap: () => setState(() => alt = !alt), width: w)
+                  : _key(k.label, k: k, spoken: k.name, width: w),
+      // Only while the program asks for the mouse: lit, touch is its.
+      if (s.screen.mouseTrack != 0) _key('Touch as mouse', icon: Icons.mouse_outlined, latched: mouse, onTap: () => setState(() => mouse = !mouse), width: w),
+    ];
+    return scroll ? SingleChildScrollView(key: const Key('keys-row'), scrollDirection: Axis.horizontal, child: Row(children: keys)) : Row(key: const Key('keys-row'), children: keys);
+  }
+
+  // Saved commands for this host, sent with a tap.
+  Future<void> _snippets() async {
+    final st = widget.st;
+    final picked = await showModalBottomSheet<Snippet>(
+      context: context,
+      backgroundColor: P.ink,
+      builder: (c) {
+        final list = st.snippetsFor(widget.host);
+        return SafeArea(
+          child: ListView(shrinkWrap: true, padding: const EdgeInsets.fromLTRB(12, 16, 12, 12), children: [
+            const Padding(padding: EdgeInsets.only(left: 8, bottom: 8), child: Text('Saved commands', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600))),
+            if (list.isEmpty) const Padding(padding: EdgeInsets.all(8), child: Text('None yet.', style: TextStyle(color: P.muted))),
+            for (final (i, x) in list.indexed)
+              ListTile(
+                key: Key('snippet-$i'),
+                title: Text(x.name.isEmpty ? x.text : x.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: Text(x.text, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontFamily: mono, fontSize: 12, color: P.muted)),
+                trailing: Icon(x.run ? Icons.keyboard_return : Icons.short_text, color: P.muted, size: 18),
+                onTap: () => Navigator.pop(c, x),
+              ),
+            TextButton.icon(
+              key: const Key('snippets-edit'),
+              icon: const Icon(Icons.edit_outlined),
+              label: const Text('Edit saved commands'),
+              onPressed: () {
+                Navigator.pop(c);
+                Navigator.push(context, MaterialPageRoute(builder: (_) => SnippetsPage(st: st, host: widget.host.local ? null : widget.host)));
+              },
+            ),
+          ]),
+        );
+      },
+    );
+    if (picked == null || !mounted) return;
+    s.input(picked.bytes);
+    view.currentState?.focus();
+  }
+
+  // Another live session, or a new one to this host, in this page's place.
+  Future<void> _switch() async {
+    final st = widget.st;
+    final h = widget.host;
+    final picked = await showModalBottomSheet<Session>(
+      context: context,
+      backgroundColor: P.ink,
+      builder: (c) => SafeArea(
+        child: ListView(shrinkWrap: true, padding: const EdgeInsets.fromLTRB(12, 16, 12, 12), children: [
+          const Padding(padding: EdgeInsets.only(left: 8, bottom: 8), child: Text('Switch session', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600))),
+          for (final o in st.live)
+            if (!identical(o, s))
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Card2(
+                  key: Key('switch-${st.label(o)}'),
+                  color: o.local ? P.purpleDeep : P.surface,
+                  border: o.local ? P.purpleLine : P.tealLine,
+                  onTap: () => Navigator.pop(c, o),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(st.label(o), style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: o.local ? P.localText : P.text)),
+                    if (!o.local && o.title.isNotEmpty) RemoteTitle(o.title),
+                  ]),
+                ),
+              ),
+          if (!h.local)
+            TextButton.icon(
+              key: const Key('switch-new'),
+              icon: const Icon(Icons.add),
+              label: Text('New session to ${h.name}'),
+              onPressed: () => Navigator.pop(c, st.openNew(h, s.screen.rows, s.screen.cols)),
+            ),
+        ]),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    Navigator.pushReplacement(
+      context,
+      PageRouteBuilder<void>(
+        pageBuilder: (_, _, _) => TerminalPage(st: st, host: picked.host, session: picked),
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+      ),
+    );
+  }
 
   Widget _title() {
     final h = widget.host;
@@ -140,6 +262,8 @@ class _TerminalPageState extends State<TerminalPage> {
         actions: [
           if (!local && onlyDetails(s))
             IconButton(key: const Key('connection-details-open'), tooltip: 'Connection details', icon: const Icon(Icons.info_outline), onPressed: () => showConnectionDetails(context, s)),
+          IconButton(key: const Key('switch-session'), tooltip: 'Switch session', icon: const Icon(Icons.layers_outlined), onPressed: _switch),
+          IconButton(key: const Key('snippets'), tooltip: 'Saved commands', icon: const Icon(Icons.bolt_outlined), onPressed: _snippets),
           IconButton(tooltip: 'Paste', icon: const Icon(Icons.content_paste), onPressed: () => pasteInto(context, s)),
           if (s.exitCode == null)
             IconButton(
@@ -182,24 +306,15 @@ class _TerminalPageState extends State<TerminalPage> {
             onInput: s.input,
             onResize: s.resize,
             onPaste: (t) => pasteText(context, s, t),
+            fontSize: widget.st.fontSize,
+            onFontSize: widget.st.setFontSize,
           ),
         ),
         if (local) const LocalNote(),
         Container(
           decoration: BoxDecoration(color: local ? P.purpleDeep : P.ink, border: local ? const Border(top: BorderSide(color: P.purpleLine)) : null),
           padding: const EdgeInsets.fromLTRB(5, 4, 5, 8),
-          child: Row(children: [
-            _key('Esc', [27]),
-            _key('Tab', [9]),
-            _key('Ctrl', [], latched: ctrl, onTap: () => setState(() => ctrl = !ctrl)),
-            _key('Alt', [], latched: alt, onTap: () => setState(() => alt = !alt)),
-            _key('←', s.screen.appCursor ? [27, 79, 68] : [27, 91, 68]),
-            _key('↑', s.screen.appCursor ? [27, 79, 65] : [27, 91, 65]),
-            _key('↓', s.screen.appCursor ? [27, 79, 66] : [27, 91, 66]),
-            _key('→', s.screen.appCursor ? [27, 79, 67] : [27, 91, 67]),
-            // Only while the program asks for the mouse: lit, touch is its.
-            if (s.screen.mouseTrack != 0) _key('Touch as mouse', [], icon: Icons.mouse_outlined, latched: mouse, onTap: () => setState(() => mouse = !mouse)),
-          ]),
+          child: _keysRow(),
         ),
       ]),
     );

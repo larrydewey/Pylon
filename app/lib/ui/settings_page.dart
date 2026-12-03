@@ -3,6 +3,8 @@ import 'package:material_ui/material_ui.dart';
 import '../backend/select.dart';
 import '../theme.dart';
 import 'app_state.dart';
+import 'keys_row_page.dart';
+import 'snippets_page.dart';
 import 'warning_page.dart';
 import 'widgets.dart';
 
@@ -56,7 +58,56 @@ class _SettingsPageState extends State<SettingsPage> {
                 setSecure(v);
               },
             ),
+            if (!desktopLayout) ...[
+              const Divider(height: 1),
+              ListTile(
+                key: const Key('settings-keys'),
+                title: const Text('Keys row'),
+                subtitle: Text('${st.keysRow.length} keys under the terminal', style: const TextStyle(color: P.muted)),
+                trailing: const Icon(Icons.chevron_right, color: P.muted),
+                onTap: () async {
+                  await Navigator.push(context, MaterialPageRoute(builder: (_) => KeysRowPage(st: st)));
+                  setState(() {});
+                },
+              ),
+              const Divider(height: 1),
+              ListTile(
+                title: const Text('Font size'),
+                subtitle: Slider(
+                  key: const Key('settings-font'),
+                  min: AppState.minFont,
+                  max: AppState.maxFont,
+                  divisions: ((AppState.maxFont - AppState.minFont) * 2).round(),
+                  value: st.fontSize,
+                  label: st.fontSize.toStringAsFixed(1),
+                  onChanged: (v) => setState(() => st.setFontSize(v)),
+                ),
+                trailing: Text(st.fontSize.toStringAsFixed(st.fontSize == st.fontSize.roundToDouble() ? 0 : 1), style: const TextStyle(color: P.muted)),
+              ),
+            ],
+            const Divider(height: 1),
+            ListTile(
+              key: const Key('settings-snippets'),
+              title: const Text('Saved commands'),
+              subtitle: Text(st.snippets.isEmpty ? 'None' : '${st.snippets.length} saved', style: const TextStyle(color: P.muted)),
+              trailing: const Icon(Icons.chevron_right, color: P.muted),
+              onTap: () async {
+                await Navigator.push(context, MaterialPageRoute(builder: (_) => SnippetsPage(st: st)));
+                setState(() {});
+              },
+            ),
           ]),
+        ),
+        const Section('Notifications'),
+        Card2(
+          padding: EdgeInsets.zero,
+          child: SwitchListTile(
+            key: const Key('settings-notify'),
+            title: const Text('When a session ends or rings'),
+            subtitle: const Text("While Pylon is in the background. Names the host, never what it sent; on the lock screen only that a session needs attention.", style: TextStyle(color: P.muted)),
+            value: st.notify,
+            onChanged: (v) => setState(() => st.setNotify(v)),
+          ),
         ),
         if (desktopLayout && st.backend.hasLocalShell) ...[
           const Section('Local shell'),

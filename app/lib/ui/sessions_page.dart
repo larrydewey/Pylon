@@ -4,6 +4,7 @@ import '../backend/model.dart';
 import '../backend/select.dart';
 import '../theme.dart';
 import 'app_state.dart';
+import 'kept.dart';
 import 'prompts.dart';
 import 'terminal_page.dart';
 import 'widgets.dart';
@@ -105,10 +106,7 @@ class SessionsPage extends StatelessWidget {
             ),
         ],
         const Section('Kept on servers'),
-        const Padding(
-          padding: EdgeInsets.all(8),
-          child: Text("Sessions pylond keeps for you appear when you connect to their host; resuming one takes a fresh login, so a stolen phone can't do it alone.", style: TextStyle(color: P.muted, fontSize: 13, height: 1.5)),
-        ),
+        KeptSection(st: st),
         if (st.backend.hasLocalShell) ...[
           Section('On $deviceName only'),
           Card2(

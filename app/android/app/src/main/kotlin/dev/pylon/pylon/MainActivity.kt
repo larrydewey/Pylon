@@ -386,6 +386,15 @@ class MainActivity : FlutterActivity() {
                     ConnectionService.update(this, n)
                     result.success(null)
                 }
+                "notify" -> {
+                    val id = call.argument<Number>("id")?.toInt() ?: 0
+                    SessionNotes.post(this, id, call.argument<String>("title") ?: "", call.argument<String>("text") ?: "")
+                    result.success(null)
+                }
+                "notifyClear" -> {
+                    SessionNotes.clear(this)
+                    result.success(null)
+                }
                 "openSymbolonKeys" -> Thread {
                     val ok = agent.openKeys()
                     runOnUiThread { result.success(ok) }

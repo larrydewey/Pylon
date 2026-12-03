@@ -154,6 +154,7 @@ class ProcessBackend implements Backend {
 
   String get _pylon => pylonPath;
   String get _hostsFile => '$home/app_hosts.json';
+  String get _prefsFile => '$home/app_prefs.json';
   Future<Map<String, String>> _env() async {
     final conf = await resolvConf?.call();
     return {
@@ -234,6 +235,50 @@ class ProcessBackend implements Backend {
 
   @override
   FileSession openFiles(Host h) => ProcFiles(this, h);
+
+  // The arguments every connection to [h] starts with, the Pylon
+  // protocol's for a Pylon host.
+  List<String> _base(Host h) => [
+        '--app', '-p', '${h.port}', if (h.jump.isNotEmpty) ...['-J', h.jump],
+        if (h.mode == Mode.pylon) ...[if (unverifiedPylond) '--pylond-unverified', '--pylond', pylondPath],
+      ];
+
+  @override
+  KeptListing listKept(Host h) => ProcKept(this, h, [..._base(h), '--sessions', h.target]);
+
+  @override
+  Forwarding forward(Host h, List<ForwardSpec> specs) => ProcForwarding(this, h, specs, [..._base(h), '-N', for (final f in specs) ...['-${f.kind}', f.spec], h.target]);
+
+  @override
+  Future<Map<String, dynamic>> loadPrefs() async {
+    try {
+      final f = File(_prefsFile);
+      if (!await f.exists()) return {};
+      final j = jsonDecode(await f.readAsString());
+      return j is Map<String, dynamic> ? j : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  // Saves one at a time, each whole: a later one never interleaves with
+  // an earlier one's write.
+  Future<void> _saving = Future.value();
+
+  @override
+  Future<void> savePrefs(Map<String, dynamic> prefs) {
+    final text = jsonEncode(prefs);
+    return _saving = _saving.then((_) async {
+      try {
+        await Directory(home).create(recursive: true);
+        final tmp = File('$_prefsFile.tmp');
+        await tmp.writeAsString(text, flush: true);
+        await tmp.rename(_prefsFile);
+      } catch (_) {
+        // Not saved this time; the next change saves again.
+      }
+    });
+  }
 
   @override
   Authorize authorize(Host h, List<String> keys, {bool ca = false}) => ProcAuthorize(this, h, keys, ca: ca);
@@ -403,6 +448,8 @@ class ProcSession extends Session {
         title = String.fromCharCodes(p);
       } else if (t == 4) {
         clipboardRequests.add(Uint8List.fromList(p));
+      } else if (t == 5) {
+        bells++;
       } else if (t == 6) {
         scrollback.take(Uint8List.fromList(p));
       }
@@ -708,5 +755,155 @@ class ProcAuthorize extends Authorize {
     _closed = true;
     _conn?.close();
     _end(255, 'Stopped.');
+  }
+}
+
+/// A run of the core that logs in through the agent and reports in frames
+/// (`pylon --app --sessions`, `pylon --app -N ...`): agent requests (3)
+/// answered as for a terminal, a refusal of the keys (11), and the rest
+/// left to [onFrame]; its error output to [onText].
+class _CoreRun {
+  _CoreRun(this.b, this.args, {required this.onFrame, required this.onText, required this.onExit, this.onKeys}) {
+    _start();
+  }
+
+  final ProcessBackend b;
+  final List<String> args;
+  final void Function(int type, Uint8List payload) onFrame;
+  final void Function(String text) onText;
+  final void Function(int code) onExit;
+  final void Function(AgentKeys keys)? onKeys;
+  ProcessConduit? _conn;
+  late final int _agentConn = ++b._conns;
+  final _reader = FrameReader();
+  bool _closed = false;
+
+  Future<void> _start() async {
+    try {
+      _conn = ProcessConduit(await Process.start(b.pylonPath, args, environment: await b._env()));
+    } catch (e) {
+      onText('Cannot start the Pylon core: $e');
+      onExit(255);
+      return;
+    }
+    if (_closed) {
+      _conn?.close();
+      return;
+    }
+    _conn!.output.listen((d) {
+      for (final (t, p) in _reader.add(d)) {
+        if (t == 3) {
+          _agentRequest(Uint8List.fromList(p));
+        } else {
+          onFrame(t, Uint8List.fromList(p));
+        }
+      }
+    });
+    _conn!.messages.listen(onText);
+    _conn!.exitCode.then((c) {
+      b.agentClose?.call(_agentConn);
+      onExit(c);
+    });
+  }
+
+  Future<void> _agentRequest(Uint8List req) async {
+    final a = agentRequestAllowed(req) ? b.agent : null;
+    final reply = a == null ? null : await a(_agentConn, req);
+    if (a != null && req.length >= 5 && req[4] == 11) onKeys?.call(keysIn(reply));
+    _conn?.add(frame(3, reply ?? Uint8List.fromList([0, 0, 0, 1, 5])));
+  }
+
+  void close() {
+    _closed = true;
+    b.agentClose?.call(_agentConn);
+    _conn?.close();
+  }
+}
+
+/// `pylon --app --sessions`: one frame 12 with the list (SPEC 10.3).
+class ProcKept extends KeptListing {
+  ProcKept(ProcessBackend b, Host h, List<String> args) : super(h) {
+    _run = _CoreRun(b, args, onFrame: (t, p) {
+      if (t == 12) {
+        items = parseKept(p);
+        changed();
+      } else if (t == 11) {
+        refusal = utf8.decode(p, allowMalformed: true);
+        changed();
+      }
+    }, onText: (m) {
+      messages = keepTail(messages + m);
+      changed();
+    }, onExit: (c) {
+      if (ok != null) return;
+      ok = c == 0 && items != null;
+      if (!ok! && messages.trim().isEmpty) messages = items == null && c == 0 ? 'pylond sent no list' : 'pylon stopped ($c)';
+      changed();
+    }, onKeys: (k) {
+      if (k == AgentKeys.some) return;
+      messages = keepTail(messages + (k == AgentKeys.none ? 'Symbolon offered no keys.\n' : 'Pylon cannot reach Symbolon.\n'));
+      changed();
+    });
+  }
+
+  late final _CoreRun _run;
+
+  @override
+  void close() {
+    _run.close();
+    if (ok != null) return;
+    ok = false;
+    messages = keepTail('${messages}Stopped.');
+    changed();
+  }
+}
+
+/// `pylon --app -N -L/-D/-R ...`: what it announced as each forward
+/// opened, kept apart from its other messages.
+class ProcForwarding extends Forwarding {
+  ProcForwarding(ProcessBackend b, Host h, List<ForwardSpec> specs, List<String> args) : super(h, specs) {
+    status = 'Connecting…';
+    _run = _CoreRun(b, args, onFrame: (t, p) {
+      if (t == 11) {
+        refusal = utf8.decode(p, allowMalformed: true);
+        changed();
+      }
+    }, onText: (m) {
+      _text = keepTail(_text + m);
+      final cut = _text.lastIndexOf('\n') + 1;
+      for (final l in _text.substring(0, cut).split('\n')) {
+        if (l.isEmpty) continue;
+        if (announced(l)) {
+          lines.add(l);
+          status = '';
+        } else {
+          status = keepTail('${status.startsWith('Connecting') ? '' : status}$l\n');
+        }
+      }
+      _text = _text.substring(cut);
+      changed();
+    }, onExit: (c) {
+      // `this.`: a bare exitCode is dart:io's (this process's status).
+      this.exitCode = c;
+      if (_text.isNotEmpty) status = keepTail(status + _text);
+      if (status.trim().isEmpty || status.startsWith('Connecting')) status = 'Stopped ($c)';
+      changed();
+    });
+  }
+
+  late final _CoreRun _run;
+  String _text = '';
+
+  /// Whether a line of the core's is its announcement of an open forward
+  /// (cli/pylon.resid, announce).
+  static bool announced(String l) => l.startsWith('pylon: forwarding ') || l.startsWith('pylon: SOCKS5 on ') || l.startsWith("pylon: the server's localhost:");
+
+  @override
+  void close() {
+    _run.close();
+    if (this.exitCode != null) return;
+    this.exitCode = 0;
+    status = 'Stopped.';
+    changed();
   }
 }

@@ -1232,6 +1232,14 @@ authentication required, and expire after 12 hours regardless.
     the forward opens;
   - closes forwards when the session goes to the background, unless the
     principal pinned them open.
+
+  *Done in the app:* forwards are saved with a host and started and
+  stopped together (`pylon --app -N -L/-D/-R ...`, over the Pylon
+  protocol for a Pylon host). Not yet: Pylon's own consumers, the
+  per-connection owner check and closing in the background. Until then a
+  local or SOCKS forward on a phone is opened only after a warning,
+  every time, that any app on the device can reach its ports while it
+  is open; it stays open, kept by the foreground service, until stopped.
 - **Files.** SFTP v3 over SSH, and on Pylon a resumable transfer stream
   with per-chunk BLAKE2s hashes so an interrupted transfer continues
   where it stopped. Remote file names are displayed escaped (no control
@@ -1494,7 +1502,25 @@ content.
   extra-keys row (Esc, Ctrl, Alt, Tab, arrows, `|~/-`); hardware
   keyboard support; `FLAG_SECURE` on the terminal (configurable);
   network change listener that nudges the Pylon protocol to re-send from
-  the new address.
+  the new address. *Done in the app:* several sessions to one host, each
+  numbered within its host while it has more than one ("build-01 · 2")
+  and switched between from the terminal; the keys row chosen and
+  ordered in Settings (navigation keys, F1 to F12, symbols; latched Ctrl
+  and Alt apply to them), scrolling sideways past nine keys; pinch to
+  change the font size; saved commands, sent as typed with a tap, for
+  every host or one (stored unencrypted on the device, and said so);
+  notifications, while Pylon is in the background, when a session ends
+  or rings the bell, naming the host as the principal named it and
+  never with anything the host sent, and on the lock screen only that a
+  session needs attention.
+- **Sessions pylond keeps, from the app.** The app remembers the
+  terminals pylond keeps that it has seen (their id and host, nothing
+  secret), across runs, and lists them under Sessions to pick up; a
+  shell that exits is forgotten. For a Pylon host it can also ask pylond
+  itself (`pylon --app --sessions`, a fresh login like any re-attach,
+  10.4): the list comes back as frame 12 (count, then per terminal its
+  id, attached, rows, cols, idle seconds and title) and replaces what
+  was remembered of that host.
 - **Keyboards.** Third-party input methods see every keystroke,
   including passwords typed at a `sudo` prompt. The terminal requests
   no personalized learning and no suggestions from the input method,

@@ -114,6 +114,26 @@ Future<void> keepConnections(int live) async {
   if (Platform.isAndroid) await platform.invokeMethod('connections', live);
 }
 
+/// A notification about session [id] (Android: Pylon's "Sessions"
+/// channel; Linux: notify-send, when there is one). [title] is the host's
+/// name as the principal gave it; nothing the host sent goes in one.
+Future<void> notifySession(int id, String title, String text) async {
+  try {
+    if (Platform.isAndroid) {
+      await platform.invokeMethod('notify', {'id': id, 'title': title, 'text': text});
+    } else if (Platform.isLinux) {
+      await Process.run('notify-send', ['--app-name=Pylon', '--', title, text]);
+    }
+  } catch (_) {}
+}
+
+/// Takes down the session notifications (Pylon came to the front).
+Future<void> clearSessionNotes() async {
+  try {
+    if (Platform.isAndroid) await platform.invokeMethod('notifyClear');
+  } catch (_) {}
+}
+
 /// Where signatures come from, for the desktop's title bar.
 String get agentNote => Platform.isAndroid ? 'Symbolon' : (Platform.environment['SSH_AUTH_SOCK'] != null ? 'Agent at SSH_AUTH_SOCK' : 'No agent (SSH_AUTH_SOCK unset)');
 

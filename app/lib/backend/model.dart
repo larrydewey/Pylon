@@ -8,7 +8,9 @@ import 'files.dart';
 enum Mode { ssh, pylon }
 
 class Host {
-  Host({required this.name, required this.user, required this.address, this.port = 22, this.mode = Mode.ssh, this.jump = '', this.tag = ''}) : local = false;
+  Host({required this.name, required this.user, required this.address, this.port = 22, this.mode = Mode.ssh, this.jump = '', this.tag = '', List<String>? forwards})
+      : local = false,
+        forwards = forwards ?? [];
 
   /// The local shell (SPEC 13): a shell on this device, in a sandbox of
   /// its own, never a server. Not stored with the hosts.
@@ -20,6 +22,7 @@ class Host {
         tag = '',
         port = 0,
         mode = Mode.ssh,
+        forwards = [],
         local = true;
 
   String name, user, address, jump, tag;
@@ -27,9 +30,17 @@ class Host {
   Mode mode;
   final bool local;
 
+  /// Saved port forwards, as `pylon` takes them: "L SPEC", "D SPEC" or
+  /// "R SPEC" (see [Forwarding]).
+  List<String> forwards;
+
   String get target => '$user@$address';
 
-  Map<String, Object> toJson() => {'name': name, 'user': user, 'address': address, 'port': port, 'mode': mode.name, 'jump': jump, 'tag': tag};
+  /// The host as the core addresses it: user, address and port. What is
+  /// remembered of a host (sessions pylond keeps) is filed under this.
+  String get token => '$user@${address.toLowerCase()}:$port';
+
+  Map<String, Object> toJson() => {'name': name, 'user': user, 'address': address, 'port': port, 'mode': mode.name, 'jump': jump, 'tag': tag, if (forwards.isNotEmpty) 'forwards': forwards};
 
   static Host fromJson(Map<String, dynamic> j) => Host(
         name: j['name'] as String? ?? '',
@@ -39,6 +50,7 @@ class Host {
         mode: (j['mode'] as String?) == 'pylon' ? Mode.pylon : Mode.ssh,
         jump: j['jump'] as String? ?? '',
         tag: j['tag'] as String? ?? '',
+        forwards: [for (final f in (j['forwards'] as List?) ?? const []) if (f is String) f],
       );
 }
 
@@ -102,6 +114,10 @@ abstract class Session {
   bool get resumable => linkState == linkGone && keptSession != null;
 
   final List<Uint8List> clipboardRequests = [];
+
+  /// How many times the program rang the bell (BEL), from the emulator.
+  int bells = 0;
+
   final _changes = StreamController<void>.broadcast();
   Stream<void> get changes => _changes.stream;
   void changed() => _changes.add(null);
@@ -149,6 +165,147 @@ abstract class Authorize {
   void close();
 }
 
+/// A terminal pylond keeps (`pylon --sessions`, SPEC 10.3): its id, whether
+/// a client is attached, its size, how long it has been idle, and the title
+/// the host's program set (the host's word, shown escaped).
+class KeptItem {
+  const KeptItem(this.id, this.attached, this.rows, this.cols, this.idle, this.title);
+  final int id;
+  final bool attached;
+  final int rows, cols;
+
+  /// Seconds since it last saw input or output.
+  final int idle;
+  final String title;
+}
+
+/// What a frame 12 from `pylon --app --sessions` holds: count (4), then for
+/// each the id (4), attached (1), rows (2), cols (2), idle seconds (4), the
+/// title's length (1) and its bytes. Null when it does not parse whole.
+List<KeptItem>? parseKept(List<int> p) {
+  int u32(int at) => (p[at] << 24) | (p[at + 1] << 16) | (p[at + 2] << 8) | p[at + 3];
+  if (p.length < 4) return null;
+  final n = u32(0);
+  final out = <KeptItem>[];
+  var at = 4;
+  for (var i = 0; i < n; i++) {
+    if (at + 14 > p.length) return null;
+    final tl = p[at + 13];
+    if (at + 14 + tl > p.length) return null;
+    out.add(KeptItem(u32(at), p[at + 4] != 0, (p[at + 5] << 8) | p[at + 6], (p[at + 7] << 8) | p[at + 8], u32(at + 9), String.fromCharCodes(p.sublist(at + 14, at + 14 + tl))));
+    at += 14 + tl;
+  }
+  return at == p.length ? out : null;
+}
+
+/// A listing of the terminals pylond keeps on a host: a fresh login (the
+/// agent signs, SPEC 10.4), then the list. [changes] fires as it goes.
+abstract class KeptListing {
+  KeptListing(this.host);
+  final Host host;
+
+  /// The list, once it came; null while it runs or when it failed.
+  List<KeptItem>? items;
+
+  /// Null while it runs; then whether it succeeded.
+  bool? ok;
+
+  /// What the core said (why it failed, when it did).
+  String messages = '';
+
+  /// The core's report that the host accepted none of the keys, or ''.
+  String refusal = '';
+
+  final _changes = StreamController<void>.broadcast();
+  Stream<void> get changes => _changes.stream;
+  void changed() => _changes.add(null);
+  void close();
+}
+
+/// One saved forward: [kind] 'L' (a port here to a host the server
+/// reaches), 'D' (a SOCKS proxy here, connections out from the server) or
+/// 'R' (a port on the server's loopback to a host reached from here).
+class ForwardSpec {
+  ForwardSpec(this.kind, this.spec);
+  final String kind, spec;
+
+  /// "L 8080:localhost:80" and the like; null when it is not one.
+  static ForwardSpec? parse(String s) {
+    final t = s.trim();
+    if (t.length < 3 || t[1] != ' ' || !'LDR'.contains(t[0])) return null;
+    final f = ForwardSpec(t[0], t.substring(2).trim());
+    return f.valid ? f : null;
+  }
+
+  @override
+  String toString() => '$kind $spec';
+
+  /// The port that listens on this device (L, D), or null (R listens on
+  /// the server).
+  int? get localPort {
+    if (kind == 'R') return null;
+    final p = spec.split(':');
+    final i = kind == 'D' ? p.length - 1 : p.length - 3;
+    return i < 0 ? null : int.tryParse(p[i]);
+  }
+
+  /// The shapes pylon takes (SPEC 11): loopback binds only.
+  bool get valid {
+    final p = spec.split(':');
+    bool port(String x) {
+      final n = int.tryParse(x);
+      return n != null && n > 0 && n < 65536 && '$n' == x;
+    }
+
+    bool hostOk(String x) => x.isNotEmpty && RegExp(r'^[A-Za-z0-9.\-_]+$').hasMatch(x);
+    switch (kind) {
+      case 'D':
+        return (p.length == 1 && port(p[0])) || (p.length == 2 && p[0] == '127.0.0.1' && port(p[1]));
+      case 'L':
+        return (p.length == 3 && port(p[0]) && hostOk(p[1]) && port(p[2])) || (p.length == 4 && p[0] == '127.0.0.1' && port(p[1]) && hostOk(p[2]) && port(p[3]));
+      case 'R':
+        return (p.length == 3 && port(p[0]) && hostOk(p[1]) && port(p[2])) || (p.length == 4 && p[0] == 'localhost' && port(p[1]) && hostOk(p[2]) && port(p[3]));
+    }
+    return false;
+  }
+
+  /// In words, for the list.
+  String get describe {
+    final p = spec.split(':');
+    switch (kind) {
+      case 'D':
+        return 'SOCKS proxy on 127.0.0.1:${p.last}, connections leave from the server';
+      case 'L':
+        final o = p.length - 3;
+        return '127.0.0.1:${p[o]} here → ${p[o + 1]}:${p[o + 2]} from the server';
+      default:
+        final o = p.length - 3;
+        return "The server's localhost:${p[o]} → ${p[o + 1]}:${p[o + 2]} from here";
+    }
+  }
+}
+
+/// A running set of forwards to one host (`pylon --app -N -L/-D/-R ...`):
+/// [lines] what the core announced (each forward as it opened), [status]
+/// its other messages, [exitCode] once it stopped.
+abstract class Forwarding {
+  Forwarding(this.host, this.specs);
+  final Host host;
+  final List<ForwardSpec> specs;
+
+  /// "pylon: forwarding 127.0.0.1:8080 -> ..." and the like, once open.
+  final List<String> lines = [];
+  String status = '';
+  String refusal = '';
+  int? exitCode;
+  bool get open => exitCode == null && lines.isNotEmpty;
+
+  final _changes = StreamController<void>.broadcast();
+  Stream<void> get changes => _changes.stream;
+  void changed() => _changes.add(null);
+  void close();
+}
+
 abstract class Backend {
   Future<List<Host>> loadHosts();
   Future<void> saveHosts(List<Host> hosts);
@@ -173,4 +330,16 @@ abstract class Backend {
   /// A new local shell. [shareNet] (Linux only) leaves it the device's
   /// network instead of none.
   Session openLocal(int rows, int cols, {bool shareNet = false});
+
+  /// The terminals pylond keeps for the principal on [h] (Pylon hosts).
+  KeptListing listKept(Host h);
+
+  /// Starts [specs] to [h], over SSH or (a Pylon host) the Pylon protocol.
+  Forwarding forward(Host h, List<ForwardSpec> specs);
+
+  /// The app's own preferences and what it remembers between runs (the
+  /// keys row, the font size, saved commands, sessions pylond keeps); {}
+  /// when there are none yet. Nothing secret is kept in them.
+  Future<Map<String, dynamic>> loadPrefs();
+  Future<void> savePrefs(Map<String, dynamic> prefs);
 }

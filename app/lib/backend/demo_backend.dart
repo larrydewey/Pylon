@@ -53,6 +53,52 @@ class DemoBackend implements Backend {
 
   @override
   Session openLocal(int rows, int cols, {bool shareNet = false}) => _DemoSession(Host.local(), rows, cols);
+
+  @override
+  KeptListing listKept(Host h) => _DemoKept(h);
+
+  @override
+  Forwarding forward(Host h, List<ForwardSpec> specs) => _DemoForwarding(h, specs);
+
+  Map<String, dynamic> _prefs = {};
+  @override
+  Future<Map<String, dynamic>> loadPrefs() async => _prefs;
+  @override
+  Future<void> savePrefs(Map<String, dynamic> prefs) async => _prefs = prefs;
+}
+
+/// Two kept terminals, said to be a demo.
+class _DemoKept extends KeptListing {
+  _DemoKept(super.host) {
+    _timer = Timer(const Duration(milliseconds: 500), () {
+      items = const [KeptItem(3, false, 40, 120, 5400, 'Demo: vim notes.md'), KeptItem(7, true, 24, 80, 12, 'Demo: htop')];
+      ok = true;
+      changed();
+    });
+  }
+  Timer? _timer;
+
+  @override
+  void close() => _timer?.cancel();
+}
+
+/// Forwards that say they opened, in the demo.
+class _DemoForwarding extends Forwarding {
+  _DemoForwarding(super.host, super.specs) {
+    _timer = Timer(const Duration(milliseconds: 400), () {
+      lines.addAll([for (final f in specs) 'Demo: ${f.describe} (nothing is opened in the demo)']);
+      changed();
+    });
+  }
+  Timer? _timer;
+
+  @override
+  void close() {
+    _timer?.cancel();
+    exitCode = 0;
+    status = 'Stopped.';
+    changed();
+  }
 }
 
 class _DemoSession extends Session {

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:pylon/backend/access.dart';
@@ -72,9 +73,67 @@ class FakeBackend implements Backend {
   @override
   Session openLocal(int rows, int cols, {bool shareNet = false}) => _add(FakeSession(Host.local()));
 
+  /// The listings and forwards asked for, newest last.
+  final List<FakeKept> listings = [];
+  final List<FakeForwarding> forwardings = [];
+
+  @override
+  KeptListing listKept(Host h) {
+    final k = FakeKept(h);
+    listings.add(k);
+    return k;
+  }
+
+  @override
+  Forwarding forward(Host h, List<ForwardSpec> specs) {
+    final f = FakeForwarding(h, specs);
+    forwardings.add(f);
+    return f;
+  }
+
+  Map<String, dynamic> prefs = {};
+  @override
+  Future<Map<String, dynamic>> loadPrefs() async => jsonDecode(jsonEncode(prefs)) as Map<String, dynamic>;
+  @override
+  Future<void> savePrefs(Map<String, dynamic> p) async => prefs = jsonDecode(jsonEncode(p)) as Map<String, dynamic>;
+
   FakeSession _add(FakeSession s) {
     opened.add(s);
     return s;
+  }
+}
+
+/// A listing the test answers by hand.
+class FakeKept extends KeptListing {
+  FakeKept(super.host);
+  bool closed = false;
+
+  void finish(List<KeptItem>? got, {String messages = ''}) {
+    items = got;
+    this.messages = messages;
+    ok = got != null;
+    changed();
+  }
+
+  @override
+  void close() => closed = true;
+}
+
+/// Forwards the test opens and stops by hand.
+class FakeForwarding extends Forwarding {
+  FakeForwarding(super.host, super.specs);
+  bool closed = false;
+
+  void opened() {
+    lines.addAll([for (final f in specs) 'pylon: ${f.describe}']);
+    changed();
+  }
+
+  @override
+  void close() {
+    closed = true;
+    exitCode ??= 0;
+    changed();
   }
 }
 

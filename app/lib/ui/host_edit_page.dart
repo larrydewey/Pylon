@@ -155,6 +155,8 @@ class _HostEditPageState extends State<HostEditPage> {
         if (widget.host != null)
           TextButton(
             onPressed: () async {
+              // Its forwards go with it: nothing would show them any more.
+              widget.st.stopForwards(widget.host!);
               widget.st.hosts.remove(widget.host);
               await widget.st.save();
               if (context.mounted) Navigator.pop(context);

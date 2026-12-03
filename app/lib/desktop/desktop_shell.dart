@@ -60,7 +60,7 @@ class DesktopShellState extends State<DesktopShell> {
     // Screens, titles and exits arrive through the sessions' AppState.
     widget.st.addListener(_redraw);
     HardwareKeyboard.instance.addHandler(_onKey);
-    widget.st.openInTab = (h) => open(h);
+    widget.st.openInTab = (h, {attach}) => open(h, attach: attach);
   }
 
   @override

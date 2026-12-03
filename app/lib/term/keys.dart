@@ -33,6 +33,14 @@ class KeyEncoder {
       LogicalKeyboardKey.f2: '\x1bOQ',
       LogicalKeyboardKey.f3: '\x1bOR',
       LogicalKeyboardKey.f4: '\x1bOS',
+      LogicalKeyboardKey.f5: '\x1b[15~',
+      LogicalKeyboardKey.f6: '\x1b[17~',
+      LogicalKeyboardKey.f7: '\x1b[18~',
+      LogicalKeyboardKey.f8: '\x1b[19~',
+      LogicalKeyboardKey.f9: '\x1b[20~',
+      LogicalKeyboardKey.f10: '\x1b[21~',
+      LogicalKeyboardKey.f11: '\x1b[23~',
+      LogicalKeyboardKey.f12: '\x1b[24~',
     };
     final s = simple[k];
     if (s != null) return utf8.encode(alt ? '\x1b$s' : s);

@@ -28,6 +28,10 @@ String get agentNote => 'Demo';
 /// No key-holding app in the demo.
 Future<bool> openKeyHolder() async => false;
 
+/// No notifications in the demo.
+Future<void> notifySession(int id, String title, String text) async {}
+Future<void> clearSessionNotes() async {}
+
 /// Nothing to keep alive in the demo.
 Future<void> keepConnections(int live) async {}
 

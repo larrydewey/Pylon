@@ -9,6 +9,8 @@ import 'ui/home.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final st = AppState(await makeBackend());
+  // In front or not: sessions that end or ring meanwhile are notified.
+  AppLifecycleListener(onStateChange: (s) => st.foreground = s == AppLifecycleState.resumed);
   runApp(PylonApp(st: st, desktop: desktopLayout));
   await st.load();
 }
