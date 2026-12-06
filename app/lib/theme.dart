@@ -3,9 +3,14 @@ import 'package:material_ui/material_ui.dart';
 /// The palette from the design canvas: ink ground, teal for trust and
 /// safe actions, amber for what needs attention, red for refusals,
 /// purple for "this device" (the local shell).
+///
+/// The grounds ([ink], [ink2], [localInk]) are true black: on an OLED
+/// screen those pixels are off, which saves power and gives the deepest
+/// contrast. Surfaces, lines and the purple bars still lift cards, sheets
+/// and the local shell off it.
 class P {
-  static const ink = Color(0xFF0E1116);
-  static const ink2 = Color(0xFF0A0C10);
+  static const ink = Color(0xFF000000);
+  static const ink2 = Color(0xFF000000);
   static const surface = Color(0xFF161B22);
   static const line = Color(0xFF2A313C);
   static const text = Color(0xFFE6EDF3);
@@ -24,7 +29,7 @@ class P {
   static const purpleDeep = Color(0xFF17131F);
   static const purpleLine = Color(0xFF3A2F52);
   // The local shell (purple always means "this device", never a server).
-  static const localInk = Color(0xFF0D0B12);
+  static const localInk = Color(0xFF000000);
   static const localText = Color(0xFFECE7F6);
   static const localMuted = Color(0xFFB7AECB);
   static const localKey = Color(0xFF211B2D);
