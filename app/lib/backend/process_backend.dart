@@ -60,6 +60,31 @@ String keepTail(String s, {int max = 16384}) {
   return '…\n${nl >= 0 && nl < 1024 ? t.substring(nl + 1) : t}';
 }
 
+/// Writes [text] to [path] whole, readable by this user only (0600): into
+/// a temporary file beside it, made owner-only while still empty, then
+/// renamed over [path]. The host list and the preferences (saved commands
+/// among them, which may hold a secret however much the app warns) are
+/// never readable by another user, not even for a moment, and an earlier
+/// file with looser permissions is replaced, not rewritten in place.
+/// dart:io cannot set permissions, so chmod does; when it fails nothing is
+/// written.
+Future<void> writePrivate(String path, String text) async {
+  final tmp = File('$path.tmp');
+  // A temporary file left by a write that never finished: its permissions
+  // are not known, so it goes and a new one is made.
+  if (await tmp.exists()) await tmp.delete();
+  await tmp.create(exclusive: true);
+  if (!Platform.isWindows) {
+    final r = await Process.run('chmod', ['600', tmp.path]);
+    if (r.exitCode != 0) {
+      await tmp.delete();
+      throw FileSystemException('cannot make it readable by this user only: ${r.stderr}'.trim(), tmp.path);
+    }
+  }
+  await tmp.writeAsString(text, flush: true);
+  await tmp.rename(path);
+}
+
 class ProcessConduit implements Conduit {
   ProcessConduit(this.p) {
     // An ended process's input takes nothing more.
@@ -195,9 +220,7 @@ class ProcessBackend implements Backend {
   @override
   Future<void> saveHosts(List<Host> hosts) async {
     await Directory(home).create(recursive: true);
-    final tmp = File('$_hostsFile.tmp');
-    await tmp.writeAsString(jsonEncode([for (final h in hosts) h.toJson()]));
-    await tmp.rename(_hostsFile);
+    await writePrivate(_hostsFile, jsonEncode([for (final h in hosts) h.toJson()]));
   }
 
   @override
@@ -271,9 +294,7 @@ class ProcessBackend implements Backend {
     return _saving = _saving.then((_) async {
       try {
         await Directory(home).create(recursive: true);
-        final tmp = File('$_prefsFile.tmp');
-        await tmp.writeAsString(text, flush: true);
-        await tmp.rename(_prefsFile);
+        await writePrivate(_prefsFile, text);
       } catch (_) {
         // Not saved this time; the next change saves again.
       }
@@ -406,12 +427,14 @@ class ProcSession extends Session {
   Timer? _linkNoteTimer;
 
   // Frame 6 (SPEC 9.8): the link's state and what the core says of it.
-  // Gone, the core's own message (why, and that the shell is kept) ends
-  // the session in its status, so the note goes.
+  // The Pylon protocol's link, or (state 2 only) an SSH connection whose
+  // keepalives went unanswered. Gone, the note is kept: the core exits
+  // next, and the ended session's card says why with it (once: not when
+  // the core's message in the status says it already).
   void _onLink(int state, String note) {
     _linkNoteTimer?.cancel();
     linkState = state;
-    linkNote = state == linkGone ? '' : note;
+    linkNote = note;
     if (state == linkConnected && note.isNotEmpty) {
       _linkNoteTimer = Timer(const Duration(seconds: 6), () {
         if (linkState != linkConnected) return;

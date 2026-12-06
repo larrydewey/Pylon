@@ -22,6 +22,10 @@
     <!-- The QR scanner (QrScanner.kt), for a pin shared from another device;
          asked for when first used, and optional: the text can be pasted. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- The app lock (Settings, off unless turned on): the system's
+         BiometricPrompt, a strong biometric or the screen lock's PIN,
+         pattern or password (MainActivity.unlock). -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <application
         android:label="Pylon"

@@ -236,7 +236,7 @@ class _TerminalPageState extends State<TerminalPage> {
           const SizedBox(width: 6),
           Text(
               ended
-                  ? 'Ended (${s.exitCode})'
+                  ? (s.linkState == linkGone ? 'Connection lost' : 'Ended (${s.exitCode})')
                   : quiet
                       ? 'Reconnecting…'
                       : (h.mode == Mode.pylon ? 'Pylon · post-quantum · roaming' : 'SSH · pinned host key'),
@@ -264,6 +264,16 @@ class _TerminalPageState extends State<TerminalPage> {
             IconButton(key: const Key('connection-details-open'), tooltip: 'Connection details', icon: const Icon(Icons.info_outline), onPressed: () => showConnectionDetails(context, s)),
           IconButton(key: const Key('switch-session'), tooltip: 'Switch session', icon: const Icon(Icons.layers_outlined), onPressed: _switch),
           IconButton(key: const Key('snippets'), tooltip: 'Saved commands', icon: const Icon(Icons.bolt_outlined), onPressed: _snippets),
+          IconButton(
+            key: const Key('search-open'),
+            tooltip: 'Find in the scrollback (Ctrl+Shift+F)',
+            icon: const Icon(Icons.search),
+            onPressed: () {
+              final v = view.currentState;
+              if (v == null) return;
+              v.searching ? v.closeSearch() : v.openSearch();
+            },
+          ),
           IconButton(tooltip: 'Paste', icon: const Icon(Icons.content_paste), onPressed: () => pasteInto(context, s)),
           if (s.exitCode == null)
             IconButton(

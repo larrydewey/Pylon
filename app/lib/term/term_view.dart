@@ -13,6 +13,7 @@ import '../ui/link_sheet.dart';
 import 'keys.dart';
 import 'links.dart';
 import 'screen.dart';
+import 'search.dart';
 
 /// The 256-colour palette: the 16 ANSI colours (tuned to the app's ink
 /// ground), the 6x6x6 cube and the grey ramp.
@@ -66,6 +67,12 @@ class Palette {
 /// Focus sits on a hidden text field, so a soft keyboard or an input
 /// method has somewhere to type into; keys it does not turn into text
 /// (Enter, arrows, Ctrl and Alt chords) bubble up to this view first.
+///
+/// Ctrl+Shift+F, or [TermViewState.openSearch] (the page's Find button),
+/// opens a search bar over the terminal: what is typed there is looked for
+/// in the scrollback and on the screen ([TermSearch]), the matches in view
+/// are marked (the current one brightest), and Enter or the arrows move to
+/// the one before or after, scrolling back to it.
 class TermView extends StatefulWidget {
   const TermView({super.key, required this.screen, required this.onInput, required this.onResize, this.fontSize = 13, this.ctrl = false, this.alt = false, this.onModsUsed, this.autofocus = false, this.onFocused, this.cursor = P.teal, this.reserved, this.scrollback, this.mouse = true, this.onPaste, this.onFontSize});
 
@@ -120,6 +127,146 @@ class TermViewState extends State<TermView> {
   double _drag = 0;
 
   int get offset => _offset;
+
+  // The search bar: whether it is up, the search, what is typed in it,
+  // and the pause after typing before it searches.
+  bool _searching = false;
+  late final TermSearch _search = TermSearch(screen: () => widget.screen, scrollback: () => widget.scrollback);
+  final _query = TextEditingController();
+  final _queryFocus = FocusNode();
+  Timer? _searchSoon;
+
+  bool get searching => _searching;
+  TermSearch get search => _search;
+
+  /// Shows the search bar and puts the cursor in it; what it held before
+  /// is looked for again (the scrollback has moved on since).
+  void openSearch() {
+    setState(() => _searching = true);
+    _queryFocus.requestFocus();
+    _query.selection = TextSelection(baseOffset: 0, extentOffset: _query.text.length);
+    if (_query.text.isNotEmpty) _runSearch();
+  }
+
+  /// Puts the search bar away, the marks with it, and gives the keyboard
+  /// back to the terminal.
+  void closeSearch() {
+    _searchSoon?.cancel();
+    _search.clear();
+    setState(() => _searching = false);
+    focus();
+  }
+
+  Future<void> _runSearch() async {
+    _searchSoon?.cancel();
+    final q = _query.text;
+    final f = _search.search(q);
+    setState(() {});
+    await f;
+    if (!mounted || _search.query != q) return;
+    setState(() {});
+    _showHit();
+  }
+
+  void _searchStep(bool older) {
+    if (_search.busy) return;
+    setState(() => older ? _search.older() : _search.newer());
+    _showHit();
+  }
+
+  // Scrolls the current match into view (a full-screen program's screen
+  // does not scroll; its matches are all in view).
+  void _showHit() {
+    final h = _search.hit;
+    final sb = widget.scrollback;
+    if (h == null || widget.screen.altScreen || sb == null) return;
+    final now = sb.total < 0 ? 0 : sb.total;
+    setState(() => _offset = TermSearch.offsetFor(h, now, _rows));
+    _fetch();
+  }
+
+  // The cells of [shown] that match the search: 1, and 2 for the current
+  // match; null with no search up.
+  Uint8List? _marks(Screen shown) {
+    if (!_searching) return null;
+    final key = searchKey(_search.query);
+    if (key.isEmpty) return null;
+    final m = Uint8List(shown.rows * shown.cols);
+    final h = _search.hit;
+    final sb = widget.scrollback;
+    final alt = widget.screen.altScreen;
+    final now = alt || sb == null || sb.total < 0 ? 0 : sb.total;
+    final hy = h == null ? -1 : h.line - (now - (alt ? 0 : _offset));
+    for (final (y, a, b) in findOnScreen(shown, key)) {
+      final cur = y == hy && a == h!.start;
+      for (var x = a; x <= b; x++) {
+        m[y * shown.cols + x] = cur ? 2 : 1;
+      }
+    }
+    return m;
+  }
+
+  Widget _searchBar() {
+    final n = _search.hits.length;
+    final count = _search.query.isEmpty
+        ? ''
+        : _search.busy
+            ? 'Searching…'
+            : n == 0
+                ? 'No matches'
+                : '${_search.current + 1} of $n';
+    return Material(
+      color: P.surface,
+      elevation: 4,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10), side: const BorderSide(color: P.tealLine)),
+      child: Padding(
+        padding: const EdgeInsets.only(left: 10),
+        child: Row(children: [
+          const Icon(Icons.search, size: 18, color: P.muted),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Focus(
+              // Esc puts the bar away; Shift+Enter goes the other way.
+              onKeyEvent: (_, e) {
+                if (e is KeyDownEvent && e.logicalKey == LogicalKeyboardKey.escape) {
+                  closeSearch();
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+              child: TextField(
+                key: const Key('search-field'),
+                controller: _query,
+                focusNode: _queryFocus,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                style: const TextStyle(fontFamily: mono, fontSize: 13),
+                decoration: const InputDecoration(hintText: 'Find in the scrollback', isDense: true, border: InputBorder.none, filled: false),
+                onChanged: (_) {
+                  _searchSoon?.cancel();
+                  _searchSoon = Timer(const Duration(milliseconds: 250), _runSearch);
+                },
+                onEditingComplete: () {},
+                onSubmitted: (_) {
+                  _queryFocus.requestFocus();
+                  if (_searchSoon?.isActive ?? false) {
+                    _runSearch();
+                  } else {
+                    _searchStep(!HardwareKeyboard.instance.isShiftPressed);
+                  }
+                },
+              ),
+            ),
+          ),
+          Text(count, key: const Key('search-count'), style: const TextStyle(fontSize: 12, color: P.muted)),
+          IconButton(key: const Key('search-older'), tooltip: 'Previous match, further back (Enter)', icon: const Icon(Icons.keyboard_arrow_up, size: 20), onPressed: n == 0 ? null : () => _searchStep(true)),
+          IconButton(key: const Key('search-newer'), tooltip: 'Next match, more recent (Shift+Enter)', icon: const Icon(Icons.keyboard_arrow_down, size: 20), onPressed: n == 0 ? null : () => _searchStep(false)),
+          IconButton(key: const Key('search-close'), tooltip: 'Close the search (Esc)', icon: const Icon(Icons.close, size: 18, color: P.muted), onPressed: closeSearch),
+        ]),
+      ),
+    );
+  }
 
   /// How long a finger rests before a drag holds the mouse button, and
   /// before a press starts a selection.
@@ -298,6 +445,10 @@ class TermViewState extends State<TermView> {
   void dispose() {
     _arm?.cancel();
     _long?.cancel();
+    _searchSoon?.cancel();
+    _search.clear();
+    _query.dispose();
+    _queryFocus.dispose();
     _focus.dispose();
     _textFocus.dispose();
     _text.dispose();
@@ -695,6 +846,12 @@ class TermViewState extends State<TermView> {
     if (e is KeyUpEvent) return KeyEventResult.ignored;
     if (widget.reserved?.call(e) ?? false) return KeyEventResult.handled;
     final hk = HardwareKeyboard.instance;
+    // Ctrl+Shift+F: Pylon's search, never the program's (a shell has no
+    // use for the Shift there; Ctrl+F still reaches it).
+    if (hk.isControlPressed && hk.isShiftPressed && !hk.isAltPressed && !hk.isMetaPressed && e.logicalKey == LogicalKeyboardKey.keyF) {
+      openSearch();
+      return KeyEventResult.handled;
+    }
     final ctrl = hk.isControlPressed || widget.ctrl;
     final alt = hk.isAltPressed || widget.alt;
     final shift = hk.isShiftPressed;
@@ -735,7 +892,8 @@ class TermViewState extends State<TermView> {
       final mouse = _mouseOn;
       final sel = _selA == null ? null : Screen.ordered(_selA!, _selB!);
       final links = _shownLinks;
-      return MouseRegion(
+      final marks = _marks(shown);
+      final term = MouseRegion(
         cursor: _overLink ? SystemMouseCursors.click : MouseCursor.defer,
         onExit: (_) {
           if (_overLink) setState(() => _overLink = false);
@@ -787,7 +945,7 @@ class TermViewState extends State<TermView> {
             if (has) widget.onFocused?.call();
           },
           child: Stack(children: [
-            Positioned.fill(child: Container(color: P.ink2, padding: const EdgeInsets.fromLTRB(8, 4, 8, 4), child: CustomPaint(painter: _ScreenPainter(shown, cell, widget.fontSize, widget.cursor, sel, paneOnly ? _pane : null, links)))),
+            Positioned.fill(child: Container(color: P.ink2, padding: const EdgeInsets.fromLTRB(8, 4, 8, 4), child: CustomPaint(painter: _ScreenPainter(shown, cell, widget.fontSize, widget.cursor, sel, paneOnly ? _pane : null, links, marks)))),
             // Typed text arrives here (soft keyboards): sent at once and
             // cleared, with suggestions and learning off (SPEC 15). Keyed
             // and kept right under the screen, ahead of what comes and goes
@@ -873,12 +1031,20 @@ class TermViewState extends State<TermView> {
         ),
         ),
       );
+      if (!_searching) return term;
+      // The bar sits over the terminal, not in it: touches on it are not
+      // the terminal's (no selection, no mouse report), and the terminal
+      // keeps its size.
+      return Stack(children: [
+        Positioned.fill(child: term),
+        Positioned(top: 6, left: 8, right: 8, child: Align(alignment: Alignment.topRight, child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 460), child: _searchBar()))),
+      ]);
     });
   }
 }
 
 class _ScreenPainter extends CustomPainter {
-  _ScreenPainter(this.s, this.cell, this.fontSize, this.cursor, this.sel, this.pane, this.links);
+  _ScreenPainter(this.s, this.cell, this.fontSize, this.cursor, this.sel, this.pane, this.links, this.marks);
   final Screen s;
   final Size cell;
   final double fontSize;
@@ -890,6 +1056,10 @@ class _ScreenPainter extends CustomPainter {
 
   /// The links on [s], underlined faintly.
   final List<Link> links;
+
+  /// The search's matches, a byte a cell: 1 a match, 2 the current one
+  /// (null: no search).
+  final Uint8List? marks;
 
   bool _selected(int x, int y) {
     final v = sel;
@@ -942,6 +1112,13 @@ class _ScreenPainter extends CustomPainter {
           fg = P.ink2;
         }
         if (_selected(x, y)) bg = Color.alphaBlend(P.teal.withValues(alpha: 0.45), bg);
+        final m = marks == null ? 0 : marks![y * cols + x];
+        if (m == 2) {
+          bg = P.amber;
+          fg = P.ink2;
+        } else if (m == 1) {
+          bg = Color.alphaBlend(P.amber.withValues(alpha: 0.35), bg);
+        }
         if (A.dim(a)) fg = fg.withValues(alpha: 0.6);
         fgs[x] = fg.toARGB32();
         bgs[x] = bg.toARGB32();
@@ -1033,7 +1210,7 @@ class _ScreenPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_ScreenPainter old) => !identical(old.s, s) || old.cell != cell || old.cursor != cursor || old.sel != sel || old.pane != pane || !identical(old.links, links);
+  bool shouldRepaint(_ScreenPainter old) => !identical(old.s, s) || old.cell != cell || old.cursor != cursor || old.sel != sel || old.pane != pane || !identical(old.links, links) || !identical(old.marks, marks);
 }
 
 /// One row's text as drawn, and what it was drawn from.

@@ -137,6 +137,32 @@ Future<void> clearSessionNotes() async {
 /// Where signatures come from, for the desktop's title bar.
 String get agentNote => Platform.isAndroid ? 'Symbolon' : (Platform.environment['SSH_AUTH_SOCK'] != null ? 'Agent at SSH_AUTH_SOCK' : 'No agent (SSH_AUTH_SOCK unset)');
 
+/// Whether Pylon can lock itself with the device's screen lock (Android;
+/// a computer has its own screen lock, and Pylon's would add nothing).
+bool get appLockSupported => Platform.isAndroid;
+
+/// Whether the device has a screen lock set (PIN, pattern, password) for
+/// the app lock to ask for.
+Future<bool> screenLockSet() async {
+  if (!Platform.isAndroid) return false;
+  try {
+    return await platform.invokeMethod<bool>('lockAvailable') == true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// Asks the system for the device's screen lock or a strong biometric
+/// (MainActivity "unlock"); true only when the principal passed it.
+Future<bool> deviceUnlock() async {
+  if (!Platform.isAndroid) return false;
+  try {
+    return await platform.invokeMethod<bool>('unlock') == true;
+  } catch (_) {
+    return false;
+  }
+}
+
 /// Whether this device can scan a QR code with its camera (Android:
 /// QrScanner.kt; a computer has no camera to point).
 bool get canScan => Platform.isAndroid;

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import '../term/screen.dart';
@@ -8,7 +9,7 @@ import 'files.dart';
 enum Mode { ssh, pylon }
 
 class Host {
-  Host({required this.name, required this.user, required this.address, this.port = 22, this.mode = Mode.ssh, this.jump = '', this.tag = '', List<String>? forwards})
+  Host({required this.name, required this.user, required this.address, this.port = 22, this.mode = Mode.ssh, this.jump = '', this.tag = '', List<String>? forwards, this.startup = ''})
       : local = false,
         forwards = forwards ?? [];
 
@@ -20,12 +21,18 @@ class Host {
         address = '',
         jump = '',
         tag = '',
+        startup = '',
         port = 0,
         mode = Mode.ssh,
         forwards = [],
         local = true;
 
   String name, user, address, jump, tag;
+
+  /// "Run on connect": a command typed into a new shell on the host once
+  /// it opens, then Enter (tmux new -A -s main, say); '' for none. One
+  /// line, no control characters ([startupProblem]).
+  String startup;
   int port;
   Mode mode;
   final bool local;
@@ -40,7 +47,7 @@ class Host {
   /// remembered of a host (sessions pylond keeps) is filed under this.
   String get token => '$user@${address.toLowerCase()}:$port';
 
-  Map<String, Object> toJson() => {'name': name, 'user': user, 'address': address, 'port': port, 'mode': mode.name, 'jump': jump, 'tag': tag, if (forwards.isNotEmpty) 'forwards': forwards};
+  Map<String, Object> toJson() => {'name': name, 'user': user, 'address': address, 'port': port, 'mode': mode.name, 'jump': jump, 'tag': tag, if (forwards.isNotEmpty) 'forwards': forwards, if (startup.isNotEmpty) 'startup': startup};
 
   static Host fromJson(Map<String, dynamic> j) => Host(
         name: j['name'] as String? ?? '',
@@ -51,7 +58,34 @@ class Host {
         jump: j['jump'] as String? ?? '',
         tag: j['tag'] as String? ?? '',
         forwards: [for (final f in (j['forwards'] as List?) ?? const []) if (f is String) f],
+        startup: j['startup'] is String ? j['startup'] as String : '',
       );
+
+  /// What [startup] types into a new shell: the command and a carriage
+  /// return, as if typed, never bracketed as a paste (the shell is to run
+  /// it). Null when there is none, or when it is not one plain line: a
+  /// line break or a control character (an escape sequence among them)
+  /// could make it more than the one command shown in the host's editor.
+  List<int>? get startupBytes {
+    final c = startup.trim();
+    if (c.isEmpty || startupProblem(c) != null) return null;
+    return [...utf8.encode(c), 13];
+  }
+}
+
+/// Why [command] cannot be a host's "Run on connect" command, or null when
+/// it can: one line of at most 1000 characters, nothing that is not
+/// printable (line breaks, tabs, escape and the other C0 and C1 controls,
+/// DEL), and none of the characters that reorder text around them, so
+/// what runs is what the editor showed.
+String? startupProblem(String command) {
+  if (command.length > 1000) return 'At most 1000 characters.';
+  for (final c in command.runes) {
+    if (c == 10 || c == 13) return 'One line only: it is typed, then Enter.';
+    if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) return 'No control characters (tabs, escapes).';
+    if (c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) return 'No direction marks or line separators.';
+  }
+  return null;
 }
 
 /// A pinned key as `pylon pins` reports it.
@@ -100,8 +134,10 @@ abstract class Session {
   /// The Pylon protocol's link (SPEC 9.8), as the core reports it:
   /// [linkConnected], [linkReconnecting] (no answer from the host; the
   /// core keeps trying) or [linkGone] (silent too long: the host let the
-  /// connection go, its shell kept). [linkNote] says what is happening
-  /// in words ("" when there is nothing to say).
+  /// connection go, its shell kept). A plain SSH session reports only
+  /// [linkGone]: its keepalives went unanswered and the connection is
+  /// dead, its shell with it. [linkNote] says what is happening in words
+  /// ("" when there is nothing to say).
   int linkState = linkConnected;
   String linkNote = '';
 
@@ -112,6 +148,12 @@ abstract class Session {
   /// Whether reconnecting picks up the same shell (the link was lost, the
   /// shell was not).
   bool get resumable => linkState == linkGone && keptSession != null;
+
+  /// Whether the connection was lost (rather than the shell ending), and
+  /// with it the shell: what a plain SSH session that stopped answering
+  /// its keepalives comes to. Reconnecting is a fresh login and a new
+  /// shell.
+  bool get lost => linkState == linkGone && host.mode == Mode.ssh;
 
   final List<Uint8List> clipboardRequests = [];
 
@@ -339,7 +381,9 @@ abstract class Backend {
 
   /// The app's own preferences and what it remembers between runs (the
   /// keys row, the font size, saved commands, sessions pylond keeps); {}
-  /// when there are none yet. Nothing secret is kept in them.
+  /// when there are none yet. Nothing secret is meant to be kept in them,
+  /// but saved commands are the principal's text and may hold one: they
+  /// are stored unencrypted, readable by this user only.
   Future<Map<String, dynamic>> loadPrefs();
   Future<void> savePrefs(Map<String, dynamic> prefs);
 }

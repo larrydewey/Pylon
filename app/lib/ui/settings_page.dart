@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../backend/select.dart';
 import '../theme.dart';
+import 'app_lock.dart';
 import 'app_state.dart';
 import 'keys_row_page.dart';
 import 'snippets_page.dart';
@@ -98,6 +99,48 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ]),
         ),
+        if (st.lock.supported) ...[
+          const Section('App lock'),
+          Card2(
+            padding: EdgeInsets.zero,
+            child: Column(children: [
+              SwitchListTile(
+                key: const Key('settings-lock'),
+                title: const Text('Lock Pylon with the screen lock'),
+                subtitle: const Text('Asks for your fingerprint, face or screen lock when Pylon opens, and when it comes back from the background. Until then nothing of your sessions shows; they keep running.',
+                    style: TextStyle(color: P.muted)),
+                value: st.lock.enabled,
+                onChanged: st.lock.asking
+                    ? null
+                    : (v) async {
+                        final ok = await st.setLock(v);
+                        if (!mounted) return;
+                        setState(() {});
+                        if (!ok && v) {
+                          ScaffoldMessenger.maybeOf(this.context)?.showSnackBar(const SnackBar(
+                              content: Text('The lock stays off: set a screen lock in Android\'s settings first, then pass its prompt here.')));
+                        }
+                      },
+              ),
+              if (st.lock.enabled) ...[
+                const Divider(height: 1),
+                ListTile(
+                  title: const Text('Lock when Pylon has been away'),
+                  trailing: DropdownButton<Duration>(
+                    key: const Key('settings-lock-after'),
+                    value: st.lock.after,
+                    dropdownColor: P.surface,
+                    underline: const SizedBox.shrink(),
+                    items: [for (final d in AppLock.choices) DropdownMenuItem(value: d, child: Text(AppLock.describe(d)))],
+                    onChanged: (d) {
+                      if (d != null) setState(() => st.setLockAfter(d));
+                    },
+                  ),
+                ),
+              ],
+            ]),
+          ),
+        ],
         const Section('Notifications'),
         Card2(
           padding: EdgeInsets.zero,

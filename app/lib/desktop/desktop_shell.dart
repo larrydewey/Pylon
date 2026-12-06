@@ -27,6 +27,7 @@ import 'layout.dart';
 ///   Ctrl+Shift+arrows   focus the pane on that side
 ///   Ctrl+PageUp/PageDown previous / next tab
 ///   Ctrl+Shift+V  paste      Ctrl+Shift+K  commands
+///   Ctrl+Shift+F  find in the focused pane's scrollback (the terminal's own)
 class DesktopShell extends StatefulWidget {
   const DesktopShell({super.key, required this.st});
   final AppState st;
@@ -270,8 +271,19 @@ class DesktopShellState extends State<DesktopShell> {
             Container(width: 7, height: 7, decoration: BoxDecoration(color: ended ? P.red : (quiet ? P.amber : accent), shape: BoxShape.circle)),
             const SizedBox(width: 8),
             Expanded(child: Text(label, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: focused ? (s.local ? P.localText : P.text) : (s.local ? P.localMuted : P.muted)))),
-            if (ended) Text('Ended (${s.exitCode})  ', style: const TextStyle(fontSize: 12, color: P.red)),
+            if (ended) Text(s.linkState == linkGone ? 'Connection lost  ' : 'Ended (${s.exitCode})  ', style: const TextStyle(fontSize: 12, color: P.red)),
             if (quiet) const Text('Reconnecting…  ', style: TextStyle(fontSize: 12, color: P.amber)),
+            IconButton(
+              tooltip: 'Find in the scrollback (Ctrl+Shift+F)',
+              iconSize: 14,
+              visualDensity: VisualDensity.compact,
+              icon: Icon(Icons.search, color: s.local ? P.localMuted : P.muted),
+              onPressed: () {
+                final v = _viewKey(p).currentState;
+                if (v == null) return;
+                v.searching ? v.closeSearch() : v.openSearch();
+              },
+            ),
             IconButton(
               tooltip: 'Close pane (Ctrl+Shift+W)',
               iconSize: 14,

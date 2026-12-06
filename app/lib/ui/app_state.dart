@@ -6,12 +6,16 @@ import 'package:flutter/foundation.dart';
 import '../backend/files.dart';
 import '../backend/model.dart';
 import '../backend/select.dart';
+import 'app_lock.dart';
 import 'extra_keys.dart';
 
 /// Hosts, pins and live sessions, shared by every page.
 class AppState extends ChangeNotifier {
-  AppState(this.backend);
+  AppState(this.backend, {AppLock? lock}) : lock = lock ?? AppLock();
   final Backend backend;
+
+  /// "Lock Pylon with the screen lock" (off unless turned on).
+  final AppLock lock;
   List<Host> hosts = [];
   List<Pin> pinList = [];
 
@@ -115,6 +119,8 @@ class AppState extends ChangeNotifier {
     if (sn is List) snippets = [for (final x in sn) if (x is Map && x['text'] is String) Snippet.fromJson(x)];
     final n = p['notify'];
     if (n is bool) notify = n;
+    final lk = p['lock'], la = p['lockAfter'];
+    lock.restore(on: lk == true, afterSeconds: la is int ? la : 60);
     final kp = p['kept'];
     if (kp is List) {
       kept = [
@@ -129,6 +135,8 @@ class AppState extends ChangeNotifier {
         'fontSize': fontSize,
         'snippets': [for (final x in snippets) x.toJson()],
         'notify': notify,
+        'lock': lock.enabled,
+        'lockAfter': lock.after.inSeconds,
         'kept': [for (final x in kept) x.toJson()],
       };
 
@@ -162,6 +170,21 @@ class AppState extends ChangeNotifier {
 
   void setNotify(bool on) {
     notify = on;
+    savePrefs();
+    notifyListeners();
+  }
+
+  /// Turns the app lock on (once the principal passed the device's
+  /// prompt) or off; whether it is now as asked.
+  Future<bool> setLock(bool on) async {
+    final ok = await lock.setEnabled(on);
+    if (ok) savePrefs();
+    notifyListeners();
+    return ok;
+  }
+
+  void setLockAfter(Duration d) {
+    lock.setAfter(d);
     savePrefs();
     notifyListeners();
   }
@@ -281,9 +304,11 @@ class AppState extends ChangeNotifier {
       notifier(
           id,
           label(s),
-          s.linkState == linkGone
+          s.resumable
               ? 'The connection was lost; the shell is kept on the host.'
-              : s.exitCode == 0
+              : s.lost
+                  ? 'The connection was lost.'
+                  : s.exitCode == 0
                   ? 'The session ended.'
                   : 'The session ended (${s.exitCode}).');
     } else if (rang && _rang.add(s)) {
@@ -299,6 +324,24 @@ class AppState extends ChangeNotifier {
   Future<void> save() async {
     await backend.saveHosts(hosts);
     notifyListeners();
+  }
+
+  /// Whether a host by [h]'s name, or to its user, address and port, is
+  /// in the list already.
+  bool hasHost(Host h) => hosts.any((o) => o.name == h.name || o.token == h.token);
+
+  /// Adds hosts from an import ([parseHostImport]), leaving out those the
+  /// list has already ([hasHost]); how many it added. None is pinned:
+  /// each still needs its key pinned from a source the principal trusts.
+  Future<int> importHosts(List<Host> list) async {
+    var n = 0;
+    for (final h in list) {
+      if (hasHost(h)) continue;
+      hosts.add(h);
+      n++;
+    }
+    if (n > 0) await save();
+    return n;
   }
 
   Pin? pinFor(Host h) {
@@ -376,6 +419,14 @@ class AppState extends ChangeNotifier {
   /// another shell on the phone); [attach] picks up a shell pylond kept.
   Session openNew(Host h, int rows, int cols, {int? attach}) {
     final s = h.local ? backend.openLocal(rows, cols, shareNet: localShareNet) : backend.open(h, rows, cols, attach: attach);
+    // The host's "Run on connect", typed into a new shell once: the
+    // session holds what is typed until the core says the terminal is
+    // ready, and the shell reads it at its prompt. Not into a shell pylond
+    // kept (it ran there already), nor the local shell.
+    if (!h.local && attach == null) {
+      final b = h.startupBytes;
+      if (b != null) s.input(b);
+    }
     final taken = {for (final t in sessions) if (_of(t, h)) number(t)};
     var n = 1;
     while (taken.contains(n)) {

@@ -114,6 +114,11 @@ class SnippetsPage extends StatelessWidget {
                 value: run,
                 onChanged: (v) => set(() => run = v),
               ),
+              const Text(
+                'Saved commands are stored unencrypted on this device: no passwords or tokens.',
+                key: Key('snippet-unencrypted'),
+                style: TextStyle(color: P.muted, fontSize: 12, height: 1.4),
+              ),
             ]),
           ),
           actions: [

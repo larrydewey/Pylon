@@ -6,6 +6,7 @@ import 'app_state.dart';
 import 'files_page.dart';
 import 'forwards_page.dart';
 import 'host_edit_page.dart';
+import 'host_import_page.dart';
 import 'pin_page.dart';
 import 'sessions_page.dart';
 import 'terminal_page.dart';
@@ -47,6 +48,20 @@ class _HostsPageState extends State<HostsPage> {
             const Text('Hosts', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w600)),
             const Spacer(),
             if (st.backend.demo) const Chip2('Demo', fg: P.amber, bg: Color(0xFF3A2C10)),
+            PopupMenuButton<String>(
+              key: const Key('hosts-menu'),
+              tooltip: 'Import or export hosts',
+              icon: const Icon(Icons.more_vert, color: P.muted),
+              color: P.surface,
+              onSelected: (v) async {
+                await Navigator.push(context, MaterialPageRoute(builder: (_) => v == 'import' ? HostImportPage(st: st) : HostExportPage(st: st)));
+                if (mounted) setState(() {});
+              },
+              itemBuilder: (_) => [
+                const PopupMenuItem(key: Key('hosts-import'), value: 'import', child: Text('Import hosts')),
+                if (st.hosts.isNotEmpty) const PopupMenuItem(key: Key('hosts-export'), value: 'export', child: Text('Export hosts')),
+              ],
+            ),
           ]),
           const SizedBox(height: 14),
           TextField(decoration: const InputDecoration(hintText: 'Search hosts'), onChanged: (v) => setState(() => q = v)),

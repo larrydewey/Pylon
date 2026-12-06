@@ -26,6 +26,7 @@ class _HostEditPageState extends State<HostEditPage> {
   late final addr = TextEditingController(text: widget.host?.address ?? '');
   late final port = TextEditingController(text: '${widget.host?.port ?? 22}');
   late final jump = TextEditingController(text: widget.host?.jump ?? '');
+  late final startup = TextEditingController(text: widget.host?.startup ?? '');
   late Mode mode = widget.host?.mode ?? Mode.ssh;
   String err = '';
 
@@ -45,6 +46,12 @@ class _HostEditPageState extends State<HostEditPage> {
       setState(() => err = "Through a jump host, the Pylon protocol (v1) needs the host's address as an IP address (IPv4 or IPv6).");
       return;
     }
+    final run = startup.text.trim();
+    final bad = startupProblem(run);
+    if (bad != null) {
+      setState(() => err = 'Run on connect: $bad');
+      return;
+    }
     final h = widget.host ?? Host(name: '', user: '', address: '');
     h
       ..name = name.text.trim()
@@ -52,6 +59,7 @@ class _HostEditPageState extends State<HostEditPage> {
       ..address = a
       ..port = p
       ..jump = jump.text.trim()
+      ..startup = run
       ..mode = mode;
     final added = widget.host == null;
     if (added) widget.st.hosts.add(h);
@@ -83,6 +91,24 @@ class _HostEditPageState extends State<HostEditPage> {
         ]),
         const SizedBox(height: 12),
         TextField(controller: jump, decoration: const InputDecoration(labelText: 'Reach through (optional)', hintText: 'user@jump-host[:port]')),
+        const Section('Run on connect'),
+        TextField(
+          key: const Key('edit-startup'),
+          controller: startup,
+          autocorrect: false,
+          enableSuggestions: false,
+          style: const TextStyle(fontFamily: mono, fontSize: 13),
+          decoration: const InputDecoration(labelText: 'Command (optional)', hintText: 'tmux new -A -s main'),
+          onChanged: (_) => setState(() {}),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          startup.text.trim().isEmpty
+              ? 'Typed into each new shell on this host once it opens, then Enter. Not into a shell pylond kept for you.'
+              : 'Each new shell on this host starts by running: ${startup.text.trim()}',
+          key: const Key('edit-startup-note'),
+          style: const TextStyle(fontSize: 12, color: P.muted),
+        ),
         const Section('Protocol'),
         SegmentedButton<Mode>(
           segments: const [ButtonSegment(value: Mode.ssh, label: Text('SSH')), ButtonSegment(value: Mode.pylon, label: Text('Pylon (roaming)'))],

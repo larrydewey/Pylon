@@ -92,7 +92,9 @@ class _SessionNoteState extends State<SessionNote> {
 /// answer, amber, with how long and that the core keeps trying; back, a
 /// few seconds of "Reconnected"; and once a session to a host has ended,
 /// a way to connect again: to the same shell when only the link was lost
-/// (the host keeps it), else to a new one.
+/// (the host keeps it), else to a new one. A plain SSH connection the core
+/// found dead (its keepalives unanswered) says so, with the core's note,
+/// and that reconnecting is a fresh login and a new shell.
 class LinkNote extends StatelessWidget {
   const LinkNote({super.key, required this.session, required this.onReconnect, this.padding = 12});
   final Session session;
@@ -103,17 +105,36 @@ class LinkNote extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = session;
     if (s.local) return const SizedBox.shrink();
+    // The core's word on a lost connection, unless its message (shown
+    // above, in the session's note) says it already.
+    final note = s.linkNote.trim();
+    final why = note.isEmpty || s.status.contains(note) ? '' : '${visible(note)}\n';
     if (s.exitCode != null) {
-      final kept = s.resumable;
+      final kept = s.resumable, lost = s.lost;
+      final name = visible(s.host.name, oneLine: true);
       return _card(
-        color: kept ? P.amberDeep : P.surface,
-        border: kept ? P.amberLine : P.line,
-        icon: kept ? Icons.pause_circle_outline : Icons.restart_alt,
-        fg: kept ? P.amber : P.muted,
+        key: const Key('ended-note'),
+        color: kept || lost ? P.amberDeep : P.surface,
+        border: kept || lost ? P.amberLine : P.line,
+        icon: kept ? Icons.pause_circle_outline : (lost ? Icons.link_off : Icons.restart_alt),
+        fg: kept || lost ? P.amber : P.muted,
         text: kept
-            ? 'Your shell is still running on ${visible(s.host.name, oneLine: true)} (session ${s.keptSession}). Reconnecting signs in again and picks it up where you left it.'
-            : 'Connecting again starts a new shell.',
-        action: FilledButton(key: const Key('reconnect'), onPressed: onReconnect, child: Text(kept ? 'Reconnect' : 'Connect again')),
+            ? '${why}Your shell is still running on $name (session ${s.keptSession}). Reconnecting signs in again and picks it up where you left it.'
+            : lost
+                ? '${why}The connection to $name was lost, and its shell with it. Reconnecting signs in again and starts a new shell.'
+                : 'Connecting again starts a new shell.',
+        action: Tooltip(
+          message: kept ? 'Sign in again and pick up session ${s.keptSession}' : 'A fresh login and a new shell',
+          child: FilledButton(key: const Key('reconnect'), onPressed: onReconnect, child: Text(kept ? 'Reconnect' : (lost ? 'Reconnect (new shell)' : 'Connect again'))),
+        ),
+      );
+    }
+    if (s.linkState == linkGone) {
+      // Gone, the core about to exit: its note, until it has.
+      if (note.isEmpty) return const SizedBox.shrink();
+      return Semantics(
+        liveRegion: true,
+        child: _card(key: const Key('link-note'), color: P.amberDeep, border: P.amberLine, icon: Icons.link_off, fg: P.amber, text: visible(note)),
       );
     }
     if (s.linkNote.isEmpty) return const SizedBox.shrink();

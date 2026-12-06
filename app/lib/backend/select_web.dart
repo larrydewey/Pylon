@@ -23,6 +23,11 @@ String get deviceName => 'this device';
 /// No camera in the demo.
 bool get canScan => false;
 
+/// No app lock in the demo.
+bool get appLockSupported => false;
+Future<bool> screenLockSet() async => false;
+Future<bool> deviceUnlock() async => false;
+
 String get agentNote => 'Demo';
 
 /// No key-holding app in the demo.

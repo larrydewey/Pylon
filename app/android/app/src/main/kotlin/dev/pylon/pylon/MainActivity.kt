@@ -1,13 +1,17 @@
 package dev.pylon.pylon
 
 import android.app.ActivityOptions
+import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.net.ConnectivityManager
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.IBinder
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
@@ -164,10 +168,58 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // The app lock (Settings, "Lock Pylon with the screen lock"): the
+    // device's own screen lock, asked for by the system, never by Pylon.
+    // Android 11 and later: BiometricPrompt, a strong biometric or the
+    // device credential (PIN, pattern, password); Android 10: the device
+    // credential's confirmation screen. One prompt at a time.
+    private var unlockPending: MethodChannel.Result? = null
+    private val unlockCode = 43
+
+    /** Whether the device has a screen lock the app lock can use. */
+    private fun lockAvailable(): Boolean = getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true
+
+    private fun unlock(result: MethodChannel.Result) {
+        if (unlockPending != null) { result.success(false); return }
+        val km = getSystemService(KeyguardManager::class.java)
+        if (km == null || !km.isDeviceSecure) { result.success(false); return }
+        unlockPending = result
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val prompt = BiometricPrompt.Builder(this)
+                    .setTitle("Unlock Pylon")
+                    .setSubtitle("Your sessions stay hidden until you do")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                    .build()
+                prompt.authenticate(CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult?) = unlocked(true)
+                    // Cancelled, locked out, or no way to authenticate: still locked.
+                    override fun onAuthenticationError(code: Int, why: CharSequence?) = unlocked(false)
+                    // A single attempt that failed: the prompt stays up for another.
+                })
+            } else {
+                @Suppress("DEPRECATION")
+                val i = km.createConfirmDeviceCredentialIntent("Unlock Pylon", "Your sessions stay hidden until you do")
+                if (i == null) { unlocked(false); return }
+                @Suppress("DEPRECATION")
+                startActivityForResult(i, unlockCode)
+            }
+        } catch (e: Exception) {
+            unlocked(false)
+        }
+    }
+
+    private fun unlocked(ok: Boolean) {
+        val r = unlockPending ?: return
+        unlockPending = null
+        r.success(ok)
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == unlockCode) { unlocked(resultCode == RESULT_OK); return }
         if (requestCode != docCreateCode && requestCode != docOpenCode) return
         val result = docPending ?: return
         docPending = null
@@ -325,8 +377,14 @@ class MainActivity : FlutterActivity() {
 
     // Symbolon's consent sheet, started by Pylon while it is in front (the
     // principal is using it): Symbolon's service, in the background, may
-    // not start an activity itself. Called off the main thread.
+    // not start an activity itself. Only a PendingIntent Symbolon itself
+    // made is started (SymbolonAgent checks this too): anything else is
+    // refused and the principal is told. Called off the main thread.
     private fun startConsent(pi: PendingIntent): Boolean {
+        if (!SymbolonAgent.fromSymbolon(pi)) {
+            SymbolonAgent.refuse(this, pi)
+            return false
+        }
         val done = CountDownLatch(1)
         var ok = false
         runOnUiThread {
@@ -376,6 +434,8 @@ class MainActivity : FlutterActivity() {
                     )
                 )
                 "resolvConf" -> result.success(resolvConf())
+                "lockAvailable" -> result.success(lockAvailable())
+                "unlock" -> unlock(result)
                 "connections" -> {
                     val n = (call.arguments as? Number)?.toInt() ?: 0
                     if (n > 0 && Build.VERSION.SDK_INT >= 33 &&

@@ -199,6 +199,11 @@ class Scrollback {
 
   HistoryRow? at(int i) => i >= start && i < start + rows.length ? rows[i - start] : null;
 
+  // Told of each answer taken (the scrollback search waits on them).
+  final List<void Function()> _listeners = [];
+  void addListener(void Function() f) => _listeners.add(f);
+  void removeListener(void Function() f) => _listeners.remove(f);
+
   /// Whether lines [from, from + count) are all here.
   bool has(int from, int count) => from >= start && from + count <= start + rows.length;
 
@@ -227,6 +232,9 @@ class Scrollback {
     if (count > 0) {
       start = from;
       rows = got;
+    }
+    for (final f in List.of(_listeners)) {
+      f();
     }
     return true;
   }

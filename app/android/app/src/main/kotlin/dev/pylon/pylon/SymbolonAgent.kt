@@ -6,8 +6,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.Parcel
+import android.util.Log
+import android.widget.Toast
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -44,6 +48,20 @@ class SymbolonAgent(private val ctx: Context) {
         const val CLOSE = IBinder.FIRST_CALL_TRANSACTION + 2
         val FAILURE = byteArrayOf(0, 0, 0, 1, 5)
         const val DESCRIPTOR = "dev.symbolon.ISshAgent"
+
+        const val TAG = "PylonAgent"
+
+        /** True when [pi] was made by the Symbolon package, the only one whose consent sheet Pylon starts. */
+        fun fromSymbolon(pi: PendingIntent): Boolean = pi.creatorPackage == PACKAGE
+
+        /** Says, in the log and on screen, that a consent sheet [pi] from another package was refused. */
+        fun refuse(ctx: Context, pi: PendingIntent) {
+            val by = pi.creatorPackage ?: "an unknown package"
+            Log.w(TAG, "refused a consent request: its PendingIntent was made by $by, not by $PACKAGE")
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(ctx, "Pylon refused a signing request: its consent screen came from $by, not from Symbolon", Toast.LENGTH_LONG).show()
+            }
+        }
 
         /** SHA-256 of Symbolon's release signing certificates (lower-case hex), set at build time. */
         val PINNED: Set<String> = BuildConfig.SYMBOLON_CERTS.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
@@ -130,6 +148,14 @@ class SymbolonAgent(private val ctx: Context) {
         } ?: return null
         first.first?.let { return it }
         val pi = first.second ?: return FAILURE
+        // The service is the pinned Symbolon, but the PendingIntent it hands
+        // back is started with Pylon in front: it must be one Symbolon made,
+        // not one it relayed from another app, or that app's activity would
+        // open where the principal expects Symbolon's consent sheet.
+        if (!fromSymbolon(pi)) {
+            refuse(ctx, pi)
+            return FAILURE
+        }
         if (!consent(pi)) return FAILURE
         return transact(WAIT, { it.writeLong(conn) }) { r -> if (r.readInt() == 0) r.createByteArray() else FAILURE } ?: FAILURE
     }

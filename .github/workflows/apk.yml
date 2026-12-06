@@ -15,10 +15,12 @@
 #   SYMBOLON_CERT_SHA256       Symbolon's release certificate(s), the only
 #                              agent service the app binds (SPEC 7.3)
 #
-# Cleaning up: secrets are written to the runner's temporary directory and
-# removed when the job ends, whatever happened; build outputs stay on the
-# discarded runner; artifacts expire after 14 days, and each run deletes
-# the APK artifacts of earlier runs on the same branch.
+# Cleaning up: secrets are written to the runner's temporary directory only
+# in the steps that use them (the Resid key for the core build, the keystore
+# for the APK build, after the dependencies are fetched), removed after
+# those steps and again when the job ends, whatever happened; build outputs
+# stay on the discarded runner; artifacts expire after 14 days, and each run
+# deletes the APK artifacts of earlier runs on the same branch.
 name: apk
 
 on:
@@ -48,7 +50,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: pylon
       - name: Release toolchain
@@ -64,7 +66,7 @@ jobs:
             . pylon/tools/release/toolchain.env
             echo "resid_ref=$RESID_COMMIT" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: larrydewey/Resid
           path: resid
@@ -87,9 +89,11 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/residc"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: Signing material
+      - name: Resid signing key
+        # Only the core build needs it; it is removed again once the core is
+        # built, before any third-party action or package runs. The Android
+        # keystore is decoded later, in the step that signs the APK.
         env:
-          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           RESID_KEY: ${{ secrets.RESID_SIGNING_KEY }}
         run: |
           umask 077
@@ -100,13 +104,6 @@ jobs:
             residc keygen "$RUNNER_TEMP/keys" > /dev/null
           fi
           echo "RESID_SIGNING_KEY=$RUNNER_TEMP/keys/resid-ed25519.key" >> "$GITHUB_ENV"
-          if [ -n "$KEYSTORE" ]; then
-            printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/keys/release.jks"
-            echo "ANDROID_KEYSTORE=$RUNNER_TEMP/keys/release.jks" >> "$GITHUB_ENV"
-            echo "SIGNED=release" >> "$GITHUB_ENV"
-          else
-            echo "SIGNED=debug" >> "$GITHUB_ENV"
-          fi
 
       - name: Signed pylond release (SPEC 8.2)
         # The maintainers attach the release made with tools/release
@@ -139,37 +136,61 @@ jobs:
           ulimit -s unlimited
           bash tools/android-core.sh
 
+      - name: Remove the Resid signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/keys/resid-ed25519.key"
+
       - name: Keep a pylond build that did not reproduce
         # The rebuilt pylond (and its LLVM IR), to compare with the release's.
         if: failure() && env.PYLOND_RELEASE_DIR != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pylond-reproduced-${{ github.run_id }}
           path: pylon/build/android/pylond-reproduced/
           retention-days: 7
           if-no-files-found: ignore
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "25"
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: 3.50.1
           channel: stable
 
-      - name: Test and build the APK
+      - name: Test the app
         working-directory: pylon/app
-        env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           flutter pub get
           flutter analyze
           flutter test
+
+      - name: Build the APK
+        # The keystore is decoded here, after the dependencies were fetched
+        # and the tests ran, so no earlier step (third-party actions and
+        # packages among them) ever sees it on disk; it is removed once
+        # Gradle has signed the APK.
+        working-directory: pylon/app
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          (umask 077; mkdir -p "$RUNNER_TEMP/keys")
+          if [ -n "$KEYSTORE" ]; then
+            (umask 077; printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/keys/release.jks")
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/keys/release.jks"
+            SIGNED=release
+          else
+            SIGNED=debug
+          fi
+          unset KEYSTORE
+          echo "SIGNED=$SIGNED" >> "$GITHUB_ENV"
           # arm64 only: the core is built for it (tools/android-core.sh).
           flutter build apk --release --target-platform android-arm64 -PsymbolonCerts="${{ vars.SYMBOLON_CERT_SHA256 }}"
+          rm -f "$RUNNER_TEMP/keys/release.jks"
           # The release asset is pylon-vX.Y.Z.apk, the name Obtainium follows.
           name="pylon-${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}"
           [ "$SIGNED" = release ] || name="$name-debug-signed"
@@ -178,7 +199,7 @@ jobs:
           (cd "$RUNNER_TEMP/out" && sha256sum "$name.apk" > "$name.apk.sha256")
           echo "APK_NAME=$name" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pylon-apk-${{ github.run_id }}
           path: ${{ runner.temp }}/out/
