@@ -97,10 +97,3 @@ jobs:
           sudo env "PATH=$OPENSSH/bin:$OPENSSH/sbin:$RUNNER_TEMP/py/bin:$PATH" bash tests/interop.sh build/pylon 2>&1 | tee "$RUNNER_TEMP/interop.log"
           test "${PIPESTATUS[0]}" = 0
           grep -q "^ok   openssh: mlkem768x25519-sha256 only, login works" "$RUNNER_TEMP/interop.log"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: interop-log-${{ github.run_id }}
-          path: ${{ runner.temp }}/interop.log
-          retention-days: 7
