@@ -799,6 +799,9 @@ except socket.timeout:
     # 4 s under the test hook), pylond saying so.
     check "pylon protocol: a connection ends at its lifetime, and says so" 1 "pylond ended this connection" \
         env PYLON_TEST_LIFETIME_SECS=4 timeout 30 "$PYLON" -p $PORT -N -L $((PORT + 18)):127.0.0.1:$W2 $PYF "$USER_NAME@127.0.0.1"
+    # Those two ran daemons of their own (the host keys and the lifetime are
+    # part of a daemon's identity): stop them, so one daemon is left.
+    pkill -f "pylond-.* serve.*(host_other\.pub|--lifetime 4)" 2>/dev/null; sleep 0.5
     kill $PR $WEB2 2>/dev/null; wait $PR $WEB2 2>/dev/null
     check "pylon protocol: a terminal (type, resize, paste, exit status)" 0 "interactive ok" \
         python3 "$(dirname "$HOSTILE")/pty_drive.py" "$PYLON" -p $PORT $PYF "$USER_NAME@127.0.0.1"
