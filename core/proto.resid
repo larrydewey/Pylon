@@ -1,32 +1,43 @@
-// The Pylon protocol, version 1 (SPEC 9): bootstrap inside SSH, the UDP
-// handshake, and data packets. EXPERIMENTAL: the handshake is a
-// Noise-IK-style composition with a hybrid post-quantum step, not a
-// verified Noise pattern; SPEC 16 requires its formal model and an
-// external review before it is enabled by default.
+// The Pylon protocol, version 2 (SPEC 9): bootstrap inside SSH, the UDP
+// handshake, and data packets. EXPERIMENTAL: SPEC 16 requires an external
+// review before it is enabled by default. Its symbolic model is
+// docs/model/pylon_v2.pv.
 //
 // Bootstrap (over the verified SSH channel to `pylond serve`):
-//   C -> S  "PYLON1" | c_static (32) | c_kem_ek (1184)
-//   S -> C  "PYLON1" | port (2) | s_static (32) | kem_ct (1088) | sid (16)
-//   psk = HKDF-SHA256(salt "pylon/1 bootstrap", ikm K_kem,
-//                     info c_static | s_static | sid)
-// The ML-KEM secret makes the psk post-quantum even when the SSH key
-// exchange was classical; the SSH channel authenticates who sent what.
+//   C -> S  "PYLON2" | c_static (32) | c_kem_ek (1184) | H (32)
+//           | host key length (2) | host key
+//   S -> C  "PYLON2" | port (2) | s_static (32) | kem_ct (1088) | sid (16)
+//   psk = HKDF-SHA256(salt "pylon/2 bootstrap", ikm K_kem,
+//         info H | SHA-256(host key) | c_static | s_static | SHA-256(ek) | ct | sid)
+// H is the SSH session's exchange hash and the host key the one the client
+// verified (a certificate's certified key). pylond refuses a host key that
+// is not one of its host's own, so a bootstrap relayed by another server
+// to this one fails: that server's key is not this host's, and changing it
+// in the hello changes the client's psk (SPEC 9.7, misbinding). The
+// ML-KEM secret makes the psk post-quantum even when the SSH key exchange
+// was classical; the SSH channel authenticates who sent what.
 //
-// Handshake (UDP; HKDF(ck, x) = HMAC-SHA256 chaining as in Noise):
-//   init   1 | idx_c (4) | e_c (32) | ek_e (1184) | AEAD(ts) (28) | mac1 (16) | mac2 (16)
-//          h <- H(h | e_c | ek_e); ck <- HKDF(ck, DH(e_c, S)); ck <- HKDF(ck,
-//          DH(c, S)); (ck, k) <- HKDF2(ck, psk); ts sealed under k, aad h
-//   resp   2 | idx_s (4) | idx_c (4) | e_s (32) | ct_e (1088) | AEAD() (16) | mac1 (16)
-//          h <- H(h | e_s | ct_e); ck <- HKDF(ck, DH(e_s, e_c)); ck <-
-//          HKDF(ck, DH(e_s, c)); ck <- HKDF(ck, K_kem_e); (ck, k) <- HKDF2(ck,
-//          psk); empty sealed under k, aad h
-//   keys   (i->r, r->i) = HKDF2(ck, "")
+// Handshake (UDP; HKDF(ck, x) = HMAC-SHA256 chaining as in Noise; both
+// statics are known from the bootstrap and neither is sent: Noise KKpsk
+// with an ephemeral ML-KEM, -> e, es, ss, psk / <- e, ekem, ee, se, psk):
+//   init   1 0 0 0 | idx_c (4) | e_c (32) | ek_e (1184) | AEAD(stamp) (28) | mac1 (16) | mac2 (16)
+//          h1 = H(h0 | S | c); h2 = H(h1 | idx_c | e_c | ek_e)
+//          ck <- HKDF(ck, DH(e_c, S)); ck <- HKDF(ck, DH(c, S)); (ck, k) <- HKDF2(ck, psk)
+//          stamp = counter (8) | wall seconds (4), sealed under k with aad h2; h3 = H(h2 | sealed)
+//   resp   2 0 0 0 | idx_s (4) | idx_c (4) | e_s (32) | ct_e (1088) | AEAD() (16) | mac1 (16)
+//          h4 = H(h3 | idx_s | idx_c | e_s | ct_e)
+//          ck <- HKDF(ck, DH(e_s, e_c)); ck <- HKDF(ck, DH(e_s, c));
+//          ck <- HKDF(ck, K_kem_e | SHA-256(ct_e)); (ck, k) <- HKDF2(ck, psk)
+//          empty sealed under k with aad h4
+//   keys   (i->r, r->i) = HKDF2(ck, h4)
 // A fresh ML-KEM key in every handshake gives each session key
-// post-quantum forward secrecy. mac1 = HMAC-SHA256(SHA-256("pylon/1 mac1" |
+// post-quantum forward secrecy. mac1 = HMAC-SHA256(SHA-256("pylon/2 mac1" |
 // S | psk), packet)[0..16]: a packet without it is dropped before any
-// other work (SPEC G11).
+// other work (SPEC G11). The responder checks the stamp's counter (it must
+// grow) after two X25519 and before any other asymmetric work, so a
+// replayed init costs it little (hs_open, then hs_answer).
 //
-// Data   4 | idx_receiver (4) | counter (8, LE) | ChaCha20-Poly1305(length (2) |
+// Data   4 0 0 0 | idx_receiver (4) | counter (8, LE) | ChaCha20-Poly1305(length (2) |
 //        payload | zeros to a multiple of 64 bytes)
 
 import "crypto.resid";
@@ -49,7 +60,11 @@ pub Static static_new() {
     return Static {.priv = p, .pub = x25519g_public(p)};
 }
 
-List(Int) magic() { return bytes_of("PYLON1"); }
+List(Int) magic() { return bytes_of("PYLON2"); }
+
+// What pylond sends instead of a reply when it refuses a bootstrap:
+// "PYLONX" | the reason, in ASCII.
+pub List(Int) refusal_magic() { return bytes_of("PYLONX"); }
 
 // ============================================================================
 // Bootstrap
@@ -60,9 +75,21 @@ pub type BootC = { Static c; MlkemKeys kem; };
 @requires(declassify)
 pub BootC boot_client_new() { return BootC {.c = static_new(), .kem = mlkem768_keygen()}; }
 
-pub List(Int) boot_hello(BootC b) { return magic().concat(b.c.pub).concat(b.kem.ek); }
+// The client's hello: its keys, the SSH session's exchange hash h and the
+// host key it verified (the plain key blob).
+pub List(Int) boot_hello(BootC b, List(Int) h, List(Int) hk) {
+    return magic().concat(b.c.pub).concat(b.kem.ek).concat(h).concat([(hk.len() >> 8) & 255, hk.len() & 255]).concat(hk);
+}
 
-pub Int boot_hello_len() { return 6 + 32 + 1184; }
+// The hello's fixed part; the host key's length is its last two bytes.
+pub Int boot_hello_head() { return 6 + 32 + 1184 + 32 + 2; }
+pub Int boot_host_key_max() { return 2048; }
+// How many bytes a hello whose fixed part is head has in all (-1: malformed).
+pub Int boot_hello_len_of(List(Int) head) {
+    if (head.len() < boot_hello_head() || !same_bytes(head[0..6], magic())) { return -1; }
+    Int n = head[boot_hello_head() - 2] * 256 + head[boot_hello_head() - 1];
+    return if (n < 1 || n > boot_host_key_max()) { -1 } else { boot_hello_head() + n };
+}
 pub Int boot_reply_len() { return 6 + 2 + 32 + 1088 + 16; }
 
 // What both sides hold after the bootstrap.
@@ -70,29 +97,53 @@ pub type Boot = { Bool ok; Int port; List(Int) c_pub; List(Int) s_pub; List(Int)
 
 Boot boot_bad() { List(Secret(UInt(8))) e = []; return Boot {.ok = false, .port = 0, .c_pub = [], .s_pub = [], .sid = [], .psk = e}; }
 
-List(Secret(UInt(8))) psk_of(List(Secret(UInt(8))) kkem, List(Int) c_pub, List(Int) s_pub, List(Int) sid) {
-    List(Secret(UInt(8))) prk = hkdf256g_extract(lift(bytes_of("pylon/1 bootstrap")), kkem);
-    return hkdf256g_expand(prk, lift(c_pub.concat(s_pub).concat(sid)), 32);
+List(Secret(UInt(8))) psk_of(List(Secret(UInt(8))) kkem, List(Int) h, List(Int) hk, List(Int) c_pub, List(Int) s_pub, List(Int) ek, List(Int) ct, List(Int) sid) {
+    List(Secret(UInt(8))) prk = hkdf256g_extract(lift(bytes_of("pylon/2 bootstrap")), kkem);
+    List(Int) info = h.concat(sha256_bytes(hk)).concat(c_pub).concat(s_pub).concat(sha256_bytes(ek)).concat(ct).concat(sid);
+    return hkdf256g_expand(prk, lift(info), 32);
 }
 
 // pylond's side: the client's hello, its own static key, the UDP port it
-// bound. The reply and the bootstrap state.
-pub type BootS = { List(Int) reply; Boot boot; };
+// bound, and its host's SSH host keys (plain key blobs). The reply and the
+// bootstrap state; why it refused, else "".
+pub type BootS = { List(Int) reply; Boot boot; Str why; };
+
+BootS boot_refused(Str why) { return BootS {.reply = refusal_magic().concat(bytes_of(why)), .boot = boot_bad(), .why = why}; }
 
 @requires(declassify)
-pub BootS boot_serve(List(Int) hello, Static s, Int port) {
-    if (hello.len() != boot_hello_len() || !same_bytes(hello[0..6], magic())) { return BootS {.reply = [], .boot = boot_bad()}; }
+pub BootS boot_serve(List(Int) hello, Static s, Int port, List(List(Int)) host_keys) {
+    Int n = boot_hello_len_of(hello);
+    if (n < 0 || hello.len() != n) { return boot_refused("malformed bootstrap (this pylond speaks the Pylon protocol version 2)"); }
     List(Int) c_pub = hello[6..38];
-    MlkemEncaps en = mlkem768_encaps(hello[38..boot_hello_len()]);
-    if (en.ct.len() != 1088) { return BootS {.reply = [], .boot = boot_bad()}; }
+    List(Int) ek = hello[38..1222];
+    List(Int) h = hello[1222..1254];
+    List(Int) hk = hello[boot_hello_head()..n];
+    if (!among(host_keys, hk, 0)) {
+        return boot_refused(if (host_keys.len() == 0) { "pylond found none of this host's SSH host keys (/etc/ssh/ssh_host_*_key.pub), so it cannot tell that the SSH connection reached this host" }
+            else { "the SSH host key the client verified is not one of this host's: the SSH connection did not end on this host" });
+    }
+    MlkemEncaps en = mlkem768_encaps(ek);
+    if (en.ct.len() != 1088) { return boot_refused("malformed bootstrap"); }
     List(Int) sid = random_bytes(16);
     List(Int) reply = magic().concat([(port >> 8) & 255, port & 255]).concat(s.pub).concat(en.ct).concat(sid);
-    Boot b = Boot {.ok = true, .port = port, .c_pub = c_pub, .s_pub = s.pub, .sid = sid, .psk = psk_of(en.k, c_pub, s.pub, sid)};
-    return BootS {.reply = reply, .boot = b};
+    Boot b = Boot {.ok = true, .port = port, .c_pub = c_pub, .s_pub = s.pub, .sid = sid, .psk = psk_of(en.k, h, hk, c_pub, s.pub, ek, en.ct, sid)};
+    return BootS {.reply = reply, .boot = b, .why = ""};
+}
+
+Bool among(List(List(Int)) ks, List(Int) k, Int i) {
+    if (i >= ks.len()) { return false; }
+    return same_bytes(ks[i], k) || among(ks, k, i + 1);
+}
+
+// pylond's refusal in a reply, or "" when it is not one.
+pub Str boot_refusal(List(Int) reply) {
+    if (reply.len() < 6 || !same_bytes(reply[0..6], refusal_magic())) { return ""; }
+    List(Int) w = reply[6..reply.len()];
+    return ascii_text(if (w.len() > 400) { w[0..400] } else { w });
 }
 
 @requires(declassify)
-pub Boot boot_finish(BootC b, List(Int) reply) {
+pub Boot boot_finish(BootC b, List(Int) h, List(Int) hk, List(Int) reply) {
     if (reply.len() != boot_reply_len() || !same_bytes(reply[0..6], magic())) { return boot_bad(); }
     Int port = reply[6] * 256 + reply[7];
     List(Int) s_pub = reply[8..40];
@@ -100,7 +151,7 @@ pub Boot boot_finish(BootC b, List(Int) reply) {
     List(Int) sid = reply[1128..1144];
     List(Secret(UInt(8))) k = mlkem768_decaps(b.kem.dk, ct);
     if (k.len() != 32 || port < 1) { return boot_bad(); }
-    return Boot {.ok = true, .port = port, .c_pub = b.c.pub, .s_pub = s_pub, .sid = sid, .psk = psk_of(k, b.c.pub, s_pub, sid)};
+    return Boot {.ok = true, .port = port, .c_pub = b.c.pub, .s_pub = s_pub, .sid = sid, .psk = psk_of(k, h, hk, b.c.pub, s_pub, b.kem.ek, ct, sid)};
 }
 
 // ============================================================================
@@ -121,11 +172,11 @@ Two hkdf2(List(Secret(UInt(8))) ck, List(Secret(UInt(8))) ikm) {
 
 List(Secret(UInt(8))) mix(List(Secret(UInt(8))) ck, List(Secret(UInt(8))) ikm) { return hkdf2(ck, ikm).a; }
 
-List(Int) h0() { return hpub(bytes_of("pylon/1 IKpsk-hybrid")); }
+pub List(Int) h0() { return hpub(bytes_of("Pylon2_KKpsk_hybrid_X25519_MLKEM768_ChaChaPoly_SHA256")); }
 
 @requires(declassify)
 pub List(Int) mac1_key(List(Int) s_pub, List(Secret(UInt(8))) psk) {
-    return ints_of(declassify(secret_join(sha256g(lift(bytes_of("pylon/1 mac1").concat(s_pub)).concat(psk))), "mac1 key: a hash of the bootstrap secret, used only to drop unauthenticated packets"));
+    return ints_of(declassify(secret_join(sha256g(lift(bytes_of("pylon/2 mac1").concat(s_pub)).concat(psk))), "mac1 key: a hash of the bootstrap secret, used only to drop unauthenticated packets"));
 }
 
 pub List(Int) mac1_of(List(Int) key, List(Int) body) { return hmac_bytes(Sha256, key, body)[0..16]; }
@@ -155,7 +206,7 @@ pub Int cookie_len() { return 52; }
 
 @requires(declassify)
 pub List(Int) cookie_key(List(Int) s_pub, List(Secret(UInt(8))) psk) {
-    return ints_of(declassify(secret_join(sha256g(lift(bytes_of("pylon/1 cookie").concat(s_pub)).concat(psk))), "cookie key: a hash of the bootstrap secret, sealing cookies under load"));
+    return ints_of(declassify(secret_join(sha256g(lift(bytes_of("pylon/2 cookie").concat(s_pub)).concat(psk))), "cookie key: a hash of the bootstrap secret, sealing cookies under load"));
 }
 
 // The cookie for a source ([a, b, c, d, port_hi, port_lo]).
@@ -187,38 +238,50 @@ pub List(Int) cookie_open(List(Int) ckey, Pending p, List(Int) pkt) {
 // Session keys and indices once a handshake completes.
 pub type SessionKeys = { Bool ok; List(Secret(UInt(8))) tx; List(Secret(UInt(8))) rx; Int my_idx; Int their_idx; };
 
-SessionKeys keys_bad() { List(Secret(UInt(8))) e = []; return SessionKeys {.ok = false, .tx = e, .rx = e, .my_idx = 0, .their_idx = 0}; }
+pub SessionKeys keys_bad() { List(Secret(UInt(8))) e = []; return SessionKeys {.ok = false, .tx = e, .rx = e, .my_idx = -1, .their_idx = 0}; }
 
 // The initiator between its init and the response.
 pub type Pending = { List(Int) pkt; List(Secret(UInt(8))) ck; List(Int) h; Static e; MlkemKeys kem; Int idx; };
 
 List(Int) le32(Int v) { return [v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255]; }
-Int rd32(List(Int) b, Int i) { return b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24); }
+pub Int rd32(List(Int) b, Int i) { return b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24); }
 
 List(Int) zero_nonce() { return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; }
 
 @requires(declassify)
 List(Int) seal_pub(List(Secret(UInt(8))) k, List(Int) nonce, List(Int) pt, List(Int) aad) { return pub_sealed(chacha20poly1305g_seal(k, nonce, lift(pt), aad)); }
 
-// A TAI64N-style timestamp: seconds and nanoseconds, big-endian.
-pub List(Int) stamp(Int ns) { return u64_be(ns / 1000000000).concat(u32_be(ns % 1000000000)); }
+// The sealed stamp: a counter the client raises with every init of a
+// bootstrap (pylond answers only a larger one than the last it took, so
+// neither clock can block or poison it), then the wall clock's seconds,
+// which nobody checks (they say when, for a reader of a capture).
+pub List(Int) stamp(Int counter, Int wall_ns) { return u64_be(counter).concat(u32_be((wall_ns / 1000000000) & 4294967295)); }
+
+// The stamp's counter.
+pub Int stamp_counter(List(Int) st) { return if (st.len() == 12 && st[0] < 128) { be64(st, 0) } else { -1 }; }
+Int be64(List(Int) b, Int i) { return (((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) << 32) | ((b[i + 4] << 24) | (b[i + 5] << 16) | (b[i + 6] << 8) | b[i + 7]); }
+
+// A random receiver index (31 bits).
+@requires(declassify)
+pub Int new_index() { List(Int) r = random_bytes(4); return ((r[0] << 24) | (r[1] << 16) | (r[2] << 8) | r[3]) & 2147483647; }
+
+List(Int) h1_of(Boot b) { return hpub(h0().concat(b.s_pub).concat(b.c_pub)); }
 
 @requires(declassify)
-pub Pending hs_init(Boot b, Static c, Int now_ns) { return hs_init_c(b, c, now_ns, []); }
+pub Pending hs_init(Boot b, Static c, Int counter, Int wall_ns) { return hs_init_c(b, c, counter, wall_ns, []); }
 
 // An init with mac2 from a cookie pylond sent (zeros without one).
 @requires(declassify)
-pub Pending hs_init_c(Boot b, Static c, Int now_ns, List(Int) cookie) {
+pub Pending hs_init_c(Boot b, Static c, Int counter, Int wall_ns, List(Int) cookie) {
     Static e = static_new();
     MlkemKeys kem = mlkem768_keygen();
-    Int idx = be32(random_bytes(4), 0) & 2147483647;
-    List(Int) h1 = hpub(h0().concat(b.s_pub));
-    List(Int) h2 = hpub(h1.concat(e.pub).concat(kem.ek));
+    Int idx = new_index();
+    List(Int) h2 = hpub(h1_of(b).concat(le32(idx)).concat(e.pub).concat(kem.ek));
     List(Secret(UInt(8))) ck0 = lift(h0());
     List(Secret(UInt(8))) ck1 = mix(ck0, x25519g_shared(e.priv, b.s_pub));
     List(Secret(UInt(8))) ck2 = mix(ck1, x25519g_shared(c.priv, b.s_pub));
     Two t = hkdf2(ck2, b.psk);
-    List(Int) enc = seal_pub(t.b, zero_nonce(), stamp(now_ns), h2);
+    List(Int) enc = seal_pub(t.b, zero_nonce(), stamp(counter, wall_ns), h2);
     List(Int) h3 = hpub(h2.concat(enc));
     List(Int) body = [1, 0, 0, 0].concat(le32(idx)).concat(e.pub).concat(kem.ek).concat(enc);
     List(Int) m1 = body.concat(mac1_of(mac1_key(b.s_pub, b.psk), body));
@@ -229,67 +292,79 @@ pub Pending hs_init_c(Boot b, Static c, Int now_ns, List(Int) cookie) {
 pub Int init_len() { return 4 + 4 + 32 + 1184 + 28 + 16 + 16; }
 pub Int resp_len() { return 4 + 4 + 4 + 32 + 1088 + 16 + 16; }
 
-// The responder's view of an init (mac1 already checked by the caller).
-pub type Answered = { List(Int) resp; SessionKeys keys; List(Int) stamp; };
+// The responder's first half (mac1 already checked by the caller): two
+// X25519 and the stamp opened, nothing more, so the caller can refuse a
+// stamp it has seen before any further asymmetric work.
+pub type HsOpened = { Bool ok; List(Int) stamp; List(Secret(UInt(8))) ck; List(Int) h; Int idx_c; List(Int) e_c; List(Int) ek_e; };
 
 @requires(declassify)
-pub Answered hs_respond(Boot b, Static s, List(Int) pkt) {
+pub HsOpened hs_open(Boot b, Static s, List(Int) pkt) {
     List(Secret(UInt(8))) none = [];
-    Answered bad = Answered {.resp = [], .keys = keys_bad(), .stamp = []};
+    HsOpened bad = HsOpened {.ok = false, .stamp = [], .ck = none, .h = [], .idx_c = 0, .e_c = [], .ek_e = []};
     if (pkt.len() != init_len() || pkt[0] != 1) { return bad; }
     Int idx_c = rd32(pkt, 4);
     List(Int) e_c = pkt[8..40];
     List(Int) ek_e = pkt[40..1224];
     List(Int) enc = pkt[1224..1252];
-    List(Int) h1 = hpub(h0().concat(s.pub));
-    List(Int) h2 = hpub(h1.concat(e_c).concat(ek_e));
+    List(Int) h2 = hpub(h1_of(b).concat(pkt[4..8]).concat(e_c).concat(ek_e));
     List(Secret(UInt(8))) d1 = x25519g_shared(s.priv, e_c);
     List(Secret(UInt(8))) d2 = x25519g_shared(s.priv, b.c_pub);
     if (d1.len() != 32 || d2.len() != 32) { return bad; }
-    List(Secret(UInt(8))) ck1 = mix(lift(h0()), d1);
-    List(Secret(UInt(8))) ck2 = mix(ck1, d2);
-    Two t = hkdf2(ck2, b.psk);
+    Two t = hkdf2(mix(mix(lift(h0()), d1), d2), b.psk);
     Option(List(Secret(UInt(8)))) ts = chacha20poly1305g_decrypt(t.b, zero_nonce(), enc, h2);
     List(Secret(UInt(8))) tsv = ts else { none };
     if (tsv.len() != 12) { return bad; }
-    List(Int) h3 = hpub(h2.concat(enc));
-    // Response: ephemeral X25519 and an ML-KEM encapsulation to ek_e.
+    return HsOpened {.ok = true, .stamp = pub_plain(tsv), .ck = t.a, .h = hpub(h2.concat(enc)), .idx_c = idx_c, .e_c = e_c, .ek_e = ek_e};
+}
+
+// The responder's view of an init.
+pub type Answered = { List(Int) resp; SessionKeys keys; List(Int) stamp; };
+
+// The second half: the response, under receiver index idx_s (the caller
+// picks one no other link of its uses).
+@requires(declassify)
+pub Answered hs_answer(Boot b, HsOpened o, Int idx_s) {
+    List(Secret(UInt(8))) none = [];
+    Answered bad = Answered {.resp = [], .keys = keys_bad(), .stamp = []};
+    if (!o.ok) { return bad; }
     Static e = static_new();
-    MlkemEncaps en = mlkem768_encaps(ek_e);
+    MlkemEncaps en = mlkem768_encaps(o.ek_e);
     if (en.ct.len() != 1088) { return bad; }
-    Int idx_s = be32(random_bytes(4), 0) & 2147483647;
-    List(Int) h4 = hpub(h3.concat(e.pub).concat(en.ct));
-    List(Secret(UInt(8))) d3 = x25519g_shared(e.priv, e_c);
+    List(Int) h4 = hpub(o.h.concat(le32(idx_s)).concat(le32(o.idx_c)).concat(e.pub).concat(en.ct));
+    List(Secret(UInt(8))) d3 = x25519g_shared(e.priv, o.e_c);
     List(Secret(UInt(8))) d4 = x25519g_shared(e.priv, b.c_pub);
     if (d3.len() != 32 || d4.len() != 32) { return bad; }
-    List(Secret(UInt(8))) ck3 = mix(mix(mix(t.a, d3), d4), en.k);
+    List(Secret(UInt(8))) ck3 = mix(mix(mix(o.ck, d3), d4), en.k.concat(lift(hpub(en.ct))));
     Two t2 = hkdf2(ck3, b.psk);
     List(Int) conf = seal_pub(t2.b, zero_nonce(), [], h4);
-    List(Int) body = [2, 0, 0, 0].concat(le32(idx_s)).concat(le32(idx_c)).concat(e.pub).concat(en.ct).concat(conf);
+    List(Int) body = [2, 0, 0, 0].concat(le32(idx_s)).concat(le32(o.idx_c)).concat(e.pub).concat(en.ct).concat(conf);
     List(Int) resp = body.concat(mac1_of(mac1_key(b.s_pub, b.psk), body));
-    Two tk = hkdf2(t2.a, none);
-    return Answered {.resp = resp, .keys = SessionKeys {.ok = true, .tx = tk.b, .rx = tk.a, .my_idx = idx_s, .their_idx = idx_c}, .stamp = pub_plain(tsv)};
+    Two tk = hkdf2(t2.a, lift(h4));
+    return Answered {.resp = resp, .keys = SessionKeys {.ok = true, .tx = tk.b, .rx = tk.a, .my_idx = idx_s, .their_idx = o.idx_c}, .stamp = o.stamp};
 }
+
+// Both halves at once (tests, and the reference of SPEC 9.7).
+@requires(declassify)
+pub Answered hs_respond(Boot b, Static s, List(Int) pkt) { return hs_answer(b, hs_open(b, s, pkt), new_index()); }
 
 @requires(declassify)
 pub SessionKeys hs_finish(Boot b, Static c, Pending p, List(Int) pkt) {
-    List(Secret(UInt(8))) none = [];
-    if (pkt.len() != resp_len() || pkt[0] != 2 || rd32(pkt, 8) != p.idx) { return keys_bad(); }
+    if (pkt.len() != resp_len() || pkt[0] != 2 || rd32(pkt, 8) != p.idx || p.pkt.len() == 0) { return keys_bad(); }
     Int idx_s = rd32(pkt, 4);
     List(Int) e_s = pkt[12..44];
     List(Int) ct = pkt[44..1132];
     List(Int) conf = pkt[1132..1148];
-    List(Int) h4 = hpub(p.h.concat(e_s).concat(ct));
+    List(Int) h4 = hpub(p.h.concat(pkt[4..12]).concat(e_s).concat(ct));
     List(Secret(UInt(8))) d3 = x25519g_shared(p.e.priv, e_s);
     List(Secret(UInt(8))) d4 = x25519g_shared(c.priv, e_s);
     List(Secret(UInt(8))) kk = mlkem768_decaps(p.kem.dk, ct);
     if (d3.len() != 32 || d4.len() != 32 || kk.len() != 32) { return keys_bad(); }
-    List(Secret(UInt(8))) ck3 = mix(mix(mix(p.ck, d3), d4), kk);
+    List(Secret(UInt(8))) ck3 = mix(mix(mix(p.ck, d3), d4), kk.concat(lift(hpub(ct))));
     Two t2 = hkdf2(ck3, b.psk);
     Option(List(Secret(UInt(8)))) ok = chacha20poly1305g_decrypt(t2.b, zero_nonce(), conf, h4);
     Bool verified = match ok { None => false, Some(x) => true };
     if (!verified) { return keys_bad(); }
-    Two tk = hkdf2(t2.a, none);
+    Two tk = hkdf2(t2.a, lift(h4));
     return SessionKeys {.ok = true, .tx = tk.a, .rx = tk.b, .my_idx = p.idx, .their_idx = idx_s};
 }
 

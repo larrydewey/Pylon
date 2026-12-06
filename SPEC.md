@@ -383,7 +383,9 @@ CNAME/DNAME following and no wildcard-expanded SSHFP; no cache (every lookup wal
 zone and one per other label); anchors are updated with Pylon, not by
 RFC 5011. The validator is exercised against constructed, signed zones
 (`tests/dnssec_zone.py`) and published known answers (RFC 8080, RFC 5155,
-a P-256 vector); it has not yet been run against the live DNS from CI.
+a P-256 vector), and weekly against the live DNS in CI (the
+`dnssec-live` workflow: each name's verdict compared with a validating
+resolver's).
 
 ## 7. User authentication and key custody
 
@@ -941,67 +943,95 @@ Each stream has its own reliability: state sync for the terminal,
 ordered retransmission with selective acknowledgement for forwards and
 files.
 
-### 9.7 Version 1 as implemented (experimental)
+### 9.7 Version 2 as implemented (experimental)
 
 `core/proto.resid`, `core/link.resid`, `cli/pylond.resid`. The sections
-above are the target; v1 implements this subset, and is off unless
-`--pylond FILE` is given. **The v1 handshake is not a verified Noise
-pattern; 16 requires a formal model and an external review before it is
-enabled by default.**
+above are the target; v2 implements this subset, and is off unless
+`--pylond FILE` is given. Version 2 replaced version 1 in Pylon 1.0 after
+the review in `docs/model/REVIEW.md`; the two do not interoperate (each
+client pushes its own build of `pylond`, so they never meet). Its
+symbolic model is `docs/model/pylon_v2.pv` (`docs/model/run.sh` runs it
+and its variants with ProVerif). **External review (16) is still required
+before it is enabled by default.**
 
 Bootstrap (stdin/stdout of `pylond serve` over the verified SSH exec
 channel, after the hash check of 8.3):
 
 ```
-C → S  "PYLON1" | c_static (32) | c_kem_ek (1184)                       1222 bytes
-S → C  "PYLON1" | port (2) | s_static (32) | kem_ct (1088) | sid (16)   1144 bytes
-psk = HKDF-SHA256(salt "pylon/1 bootstrap", ikm K_kem, info c_static | s_static | sid)
+C → S  "PYLON2" | c_static (32) | c_kem_ek (1184) | H (32) | hk length (2) | hk     1256 + |hk| bytes
+S → C  "PYLON2" | port (2) | s_static (32) | kem_ct (1088) | sid (16)           1144 bytes
+       or "PYLONX" | reason (ASCII), when pylond refuses
+psk = HKDF-SHA256(salt "pylon/2 bootstrap", ikm K_kem,
+      info H | SHA-256(hk) | c_static | s_static | SHA-256(c_kem_ek) | kem_ct | sid)
 ```
+
+`H` is the SSH session's exchange hash and `hk` the host key the client
+verified for that session (6; a host certificate's certified key, as a
+plain key blob). `pylond` serves a hello only when `hk` is one of its
+host's own SSH host keys (`/etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key.pub`,
+read before it confines itself), and refuses with a reason otherwise.
+This closes the misbinding of version 1: a malicious host M that can run
+code as the principal on another host T could relay a bootstrap made over
+SSH to M to T's `pylond`, so that the principal typed into T believing it
+was M. T's `pylond` refuses M's key, and a hello rewritten to name T's key
+leaves the client with another psk (it derives it over the key it
+verified), so the handshake fails. A host whose sshd keeps its keys
+elsewhere is refused (fail closed); `pylond --host-key FILE` names other
+key files (the test suite's sshd uses it).
 
 `pylond` writes nothing to the SSH channel after its reply, so the client
 closes SSH and `pylond` outlives it. The UDP socket is bound to the
-server address from `SSH_CONNECTION`, never the wildcard. (Not yet:
-`H` in the salt; v1 relies on the SSH channel for authenticity of both
-messages.)
+server address from `SSH_CONNECTION`, never the wildcard.
 
-Handshake, `h0 = SHA-256("pylon/1 IKpsk-hybrid")`, Noise-style chaining:
+Handshake, `h0 = SHA-256("Pylon2_KKpsk_hybrid_X25519_MLKEM768_ChaChaPoly_SHA256")`,
+Noise-style chaining. Both static keys are known from the bootstrap and
+neither is sent, so the pattern is Noise KK with the psk mixed in twice
+and an ephemeral ML-KEM: `-> e, es, ss, psk` / `<- e, ekem, ee, se, psk`.
 
 ```
-init  1 | idx_c (4) | e_c (32) | ek_e (1184) | AEAD(timestamp) (28) | mac1 (16) | mac2 (16)   1284 bytes
+init  1 0 0 0 | idx_c (4) | e_c (32) | ek_e (1184) | AEAD(stamp) (28) | mac1 (16) | mac2 (16)   1284 bytes
+      h1 = H(h0 | S | c); h2 = H(h1 | idx_c | e_c | ek_e)
       ck ← HKDF(ck, DH(e_c, S)); ck ← HKDF(ck, DH(c, S)); (ck, k) ← HKDF2(ck, psk)
-resp  2 | idx_s (4) | idx_c (4) | e_s (32) | ct_e (1088) | AEAD() (16) | mac1 (16)   1164 bytes
-      ck ← HKDF(ck, DH(e_s, e_c)); ck ← HKDF(ck, DH(e_s, c)); ck ← HKDF(ck, K_kem_e);
-      (ck, k) ← HKDF2(ck, psk)
-keys  (initiator→responder, responder→initiator) = HKDF2(ck, "")
-mac1  HMAC-SHA256(SHA-256("pylon/1 mac1" | S | psk), packet before mac1)[0..16]
+      stamp = counter (8) | wall-clock seconds (4), sealed under k with aad h2; h3 = H(h2 | sealed)
+resp  2 0 0 0 | idx_s (4) | idx_c (4) | e_s (32) | ct_e (1088) | AEAD() (16) | mac1 (16)        1164 bytes
+      h4 = H(h3 | idx_s | idx_c | e_s | ct_e)
+      ck ← HKDF(ck, DH(e_s, e_c)); ck ← HKDF(ck, DH(e_s, c)); ck ← HKDF(ck, K_kem_e | SHA-256(ct_e))
+      (ck, k) ← HKDF2(ck, psk); the empty message sealed under k with aad h4
+keys  (initiator→responder, responder→initiator) = HKDF2(ck, h4)
+mac1  HMAC-SHA256(SHA-256("pylon/2 mac1" | S | psk), packet before mac1)[0..16]
 mac2  HMAC-SHA256(cookie, packet before mac2)[0..16], or zeros without a cookie
 ```
 
-Every packet type is a 4-byte word: the type, then three zero bytes. The
-transcript hash `h` runs alongside the chaining key and is only the AEADs'
-associated data: `h1 = H(h0 | S)`, `h2 = H(h1 | e_c | ek_e)` (the init's
-timestamp is sealed with associated data `h2`), `h3 = H(h2 | sealed
-timestamp)`, `h4 = H(h3 | e_s | ct_e)` (the response's empty message, with
-`h4`). Neither static key is sent (both are known from the bootstrap), so
-the pattern is closer to Noise KKpsk with a hybrid ephemeral KEM than to IK.
-The client checks the response by its AEAD; the response's mac1 is for
-symmetry and is not checked. Data counters are 63 bits (`le64` drops bit 63
-of the nonce, and pylond refuses a counter with it set).
+The transcript covers both statics, both receiver indices and the KEM
+ciphertext, and the session keys are derived over it (h4). The client
+checks the response by its AEAD; the response's mac1 is for symmetry and
+is not checked. Data counters are 63 bits (`le64` drops bit 63 of the
+nonce, and both ends refuse a counter with it set).
+
+The stamp's counter rises with every init a client sends under one
+bootstrap; `pylond` answers only an init whose counter is above the last
+it took for that client. Neither clock is involved, so a clock that steps
+can neither block rekeys nor poison the stored value; the wall-clock
+seconds are informational. `pylond` opens the stamp after two X25519 and
+checks the counter before any other asymmetric work (ML-KEM
+encapsulation, the response's ephemeral), so a replayed init costs it two
+X25519. Receiver indices are random 31-bit values that `pylond` keeps
+unique across every key it holds.
 
 A fresh ML-KEM-768 key per handshake gives each session key post-quantum
 forward secrecy. `pylond` answers only an init with a valid mac1 and a
-timestamp newer than the last accepted one; anything else gets no reply.
+fresh counter; anything else gets no reply.
 
-Under load (8 or more mac1-valid inits taken up for an answer in the
-current second, including ones that then fail;
-`--test-busy` keeps a daemon there for tests), an init with a valid mac1
-but no valid mac2 for its source gets a cookie reply instead, before any
-asymmetric work:
+Under load (from one source address, 4 or more mac1-valid inits taken up
+in the current second; or 32 in all; or inits from more than 64
+addresses; `--test-busy` keeps a daemon there for tests), an init with a
+valid mac1 but no valid mac2 for its source gets a cookie reply instead,
+before any asymmetric work:
 
 ```
 cookie  3 | 0 0 0 | idx_c (4) | nonce (12) | ChaCha20-Poly1305(cookie (16)) (32)   52 bytes
         cookie = HMAC-SHA256(R, source address (4 or 16 bytes) | port (2))[0..16], R random, replaced every 2 minutes
-        sealed under SHA-256("pylon/1 cookie" | S | psk), associated data the init's mac1
+        sealed under SHA-256("pylon/2 cookie" | S | psk), associated data the init's mac1
 ```
 
 The client sends the init again at once with mac2 under that cookie
@@ -1009,10 +1039,19 @@ The client sends the init again at once with mac2 under that cookie
 its rekeying handshakes. Only a bootstrapped client can open a cookie,
 and pylond still sends nothing to a packet without a valid mac1.
 
-Data: `4 | receiver_idx (4) | counter (8, LE) | ChaCha20-Poly1305(length (2)
+Keys and their confirmation. `pylond` does not switch keys when it
+answers an init: it offers the new keys to the link (the newest three
+offers, each expiring after 3 minutes) and makes one current on the
+client's first packet under it. The client switches when the response
+verifies, sends a PING under the new keys at once, and keeps its previous
+keys to take what pylond still sent under them. The client keeps its last
+three inits and accepts a response to any of them; it sends another init
+after max(1 s, 2 × the smoothed handshake round trip), twice that from
+the third. So a rekey completes on a path slower than a second.
+
+Data: `4 0 0 0 | receiver_idx (4) | counter (8, LE) | ChaCha20-Poly1305(length (2)
 | frame | zeros)`, the plaintext padded to a multiple of 64 bytes (9.4),
-2048-slot replay window, roaming to the source of the latest
-authenticated packet. Frames, one per datagram:
+2048-slot replay window per key. Frames, one per datagram:
 
 ```
 OPEN 1 | sid (4) | port (2) | host length (1) | host      client → pylond only
@@ -1021,7 +1060,38 @@ ACK  3 | sid (4) | offset (8)
 FIN  4 | sid (4) | offset (8)
 RST  5 | sid (4)
 PING 6
+PATH_CHALLENGE 17 | token (8)                            pylond → client
+PATH_RESPONSE  18 | token (8)                            client → pylond
+BYE  19 | reason (1)                                     pylond → client
 ```
+
+Roaming with path validation. When the client's newest authenticated
+packet comes from an address other than the link's, `pylond` does not
+move: it sends a PATH_CHALLENGE with a fresh token to that address (at
+most one every 100 ms there, and only in answer to a packet from it), and
+moves once a PATH_RESPONSE with that token comes from it. Until then
+everything, retransmissions included, keeps going to the old address. A
+handshake never moves the link (its response goes to the init's source;
+only a link's first handshake sets its address). So an on-path attacker
+racing a copy of a packet from a spoofed source cannot point the session
+at a victim.
+
+Lifetime. A connection lasts 12 hours from its bootstrap. Then `pylond`
+sends BYE (reason 1, three times) and drops the client, its terminals
+detached and still running; it answers no further handshake for that
+bootstrap. The client stops with the reason (and on its own a minute
+later by the wall clock, should the BYE be lost), naming the session to
+pick up with a fresh login (`--session ID`, the app's Reconnect). Taking
+a key out of `authorized_keys` therefore ends every connection it made
+within 12 hours (G9).
+
+Keystroke shaping. While the client sends keystrokes or chaff (5, 9.4),
+and for 2 seconds after, `pylond` sends a terminal's frames (DATA, ACK,
+FIN of its stream) on its own 20 ms ticks, one per tick, with chaff of the
+same sealed size on a tick with none. More than two frames waiting is a
+command's output rather than an echo and goes at once. Without this the
+echo of each key left `pylond` one round trip after the key and gave away
+the timing the client hides.
 
 Go-back-N per stream, 256 KiB window, 300 ms retransmission timeout.
 pylond confirms an OPEN with `ACK sid 0` once it has connected (or
@@ -1032,7 +1102,7 @@ letters, digits, dots and hyphens) in the client and sends the address in
 an OPEN; the SOCKS client hears success when the OPEN is confirmed and
 "connection refused" when it is reset.
 
-`-R` (v1): `LISTEN 13 | port (4)` asks pylond to listen on the server's
+`-R`: `LISTEN 13 | port (4)` asks pylond to listen on the server's
 loopback port (never another address), answered `LISTENING 14 | port |
 ok (1)` (both unacknowledged: the client asks again until answered). A
 connection pylond accepts there becomes a server-initiated stream (even
@@ -1043,10 +1113,10 @@ most 16 ports per client. A port another client of the same principal
 holds moves to the one asking (that client went away without a word, as
 with ATTACH); a client's ports close when it is dropped.
 
-Files (v1, `core/files.resid`): `pylon get/put --pylond FILE [--resume]`
+Files (`core/files.resid`): `pylon get/put --pylond FILE [--resume]`
 opens `FILE 16 | sid | op (1: 0 get, 1 put) | flags (1: bit 0 resume) |
 path`, confirmed as OPEN is, on an external stream. The path is the one
-the principal typed (printable ASCII in v1; a relative one is taken under
+the principal typed (printable ASCII; a relative one is taken under
 `$HOME`). The daemon touches no file: its file helper (8.4.1) does every
 read and write, only beneath `$HOME`, never through a hidden name or a
 `.` or `..` component, and refuses others with a message (`pylond does
@@ -1071,7 +1141,7 @@ the sender's file or an error. A local file is never replaced without
 shown escaped. (SHA-256 stands in for the BLAKE2s of 11, which Resid's
 library lacks.)
 
-Further frames (v1): `SHELL 7 | sid | rows (2) | cols (2)` starts the
+Further frames: `SHELL 7 | sid | rows (2) | cols (2)` starts the
 principal's login shell on a pseudo-terminal, `RESIZE 9 | sid | rows |
 cols` (unacknowledged, so the client sends the size again every half
 second for 10 s after it changes or the link comes back), `ATTACH 10 | sid | session (4) | rows | cols` joins a kept
@@ -1090,8 +1160,8 @@ terminals detach and keep running. Lifetime: `--keep` (7 days) without a
 client while terminals run, `--idle` (600 s) otherwise, `--ephemeral` 60 s.
 
 Rekeying (9.5): the client starts a new handshake every 2 minutes;
-pylond switches keys when it answers and refuses data under keys older
-than 3 minutes. Streams carry on.
+pylond switches keys on the client's first packet under the new ones (see
+above) and refuses data under keys older than 3 minutes. Streams carry on.
 
 The UDP link goes to the address the SSH connection reached (IPv6 or
 IPv4, whichever the host name or literal gave), and `pylond` binds the
@@ -1099,7 +1169,7 @@ address that connection arrived on. Through a jump host the SSH
 connection ends at a local pipe, so the host must then be an IP address
 literal, reached directly.
 
-Limits of v1: files of up to 64 MiB (held in
+Limits of v2: files of up to 64 MiB (held in
 memory whole) with printable-ASCII remote paths, no resume over UDP alone with a ticket (re-attach always takes
 a new SSH login, which is stricter than 10.4 requires).
 
@@ -1584,6 +1654,11 @@ content.
   live in `models/` and run in CI.
 - **External review.** The Pylon protocol and `pylond` get an
   independent security review before they are enabled by default.
+  *As implemented:* the bootstrap and handshake of version 2 (9.7) are
+  modelled in ProVerif (`docs/model/pylon_v2.pv`; `docs/model/run.sh`
+  runs the model and its quantum-attacker, key-compromise and
+  no-binding variants); re-attach (10.4) is not yet. The external review
+  has not happened, so the protocol stays off by default.
 - The Resid standard library needs: ML-KEM-768 (FIPS 203), BLAKE2s,
   and a non-blocking standard-input read for the CLI.
 
@@ -1745,8 +1820,20 @@ without it):
   session loop, so the compiler gave it no loop region and every upload's
   garbage lived for the session (a 60 MB upload peaked at 2.4 GB; now
   49 MB).
-- Open: pylond's file helper follows symbolic links inside $HOME (needs
-  no-follow opens from Resid); ~/.config/pylon and pin_history are made
-  with the umask's modes (Resid has no private create_dir or append);
-  pylond's OPEN connects block its loop for up to 30 s; the bootstrap is
-  not bound to the SSH exchange hash (9.7).
+- **I17** (Pylon 1.0) pylond's file helper reaches a file only through a
+  handle opened with no symbolic link anywhere on its path (openat2
+  `RESOLVE_NO_SYMLINKS`, `O_NOFOLLOW`), so a link in `$HOME` cannot lead
+  it to a hidden file or out of the tree the path names (a new file is
+  made with `O_EXCL` and checked so before anything is written; reads go
+  through the handle; a cut or an append goes by path just after the
+  check, which only a process of the principal's could race); a file the
+  principal may only read is not served (use SSH); `pin_history` is 0600 like the pins (narrowed when an
+  older one is next written); the bootstrap is bound to the SSH session
+  (9.7, protocol version 2).
+- Open: `~/.config/pylon` itself is made with the umask's mode (Resid has
+  no private `create_dir`; every file in it is 0600); pylond's OPEN
+  connects block its loop for up to 30 s (Resid has no connect that
+  returns before it completes), stalling only the principal's own other
+  links; the SSH client's `-R` connects are limited the same way, with a
+  cap on forwarded channels and a 30-second hold on a destination that is
+  slow to fail.

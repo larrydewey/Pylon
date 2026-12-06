@@ -129,7 +129,19 @@ List(Str) other_lines(List(Str) ls, Str token, Int i, List(Str) acc) {
 pub Bool history(Str event, Str token, Str fpr, Str detail) {
     Str dir = pylon_home();
     _ = filesystem.create_dir(dir);
-    return filesystem.append_bytes(dir + "/pin_history", bytes_of(today() + " " + event + " " + token + " " + fpr + (if (str_len(detail) > 0) { " " + detail } else { "" }) + "\n"));
+    Str path = dir + "/pin_history";
+    return owner_only(path) && filesystem.append_bytes(path, bytes_of(today() + " " + event + " " + token + " " + fpr + (if (str_len(detail) > 0) { " " + detail } else { "" }) + "\n"));
+}
+
+// The file at path made (or kept) readable by its owner alone (0600),
+// never through a symbolic link: a history written before Pylon 1.0 with
+// the umask's mode (0644) is narrowed the next time it is written.
+@requires(filesystem)
+pub Bool owner_only(Str path) {
+    File f = if (filesystem.exists(path)) { filesystem.open_rw(path) } else { filesystem.create_new(path, 384) };
+    if (!filesystem.is_open(f)) { return false; }
+    Bool ok = filesystem.set_mode(f, 384);
+    return filesystem.close(f) && ok;
 }
 
 @requires(filesystem(readonly), environment)
@@ -264,4 +276,78 @@ List(Str) pl_acc(List(Str) ls, Int i, List(Str) acc) {
     Str by = if (ok) { field(f, "by=", 3) } else { "" };
     Str line = if (ok) { f[0] + " " + f[1] + " " + fingerprint(base64_decode(f[2])) + " " + (if (str_len(when) > 0) { when } else { "-" }) + " " + (if (str_len(by) > 0) { by } else { "-" }) } else { "" };
     return pl_acc(ls, i + 1, if (ok) { acc.concat([line]) } else { acc });
+}
+
+// ============================================================================
+// Post-quantum key exchange, sticky per host: $PYLON_HOME/pq_hosts, lines
+//
+//   HOST:PORT require [since=YYYY-MM-DD] [by=login|principal]
+//
+// A host listed here must negotiate mlkem768x25519-sha256: Pylon offers it
+// nothing else, and refuses a server without it before any key exchange
+// (core/transport.resid, Trust.pq). A login that negotiates the hybrid
+// with a verified host records it (by=login), so a host that had
+// post-quantum key exchange never silently loses it; `pylon pq HOST
+// require` records it by hand, `pylon pq HOST allow-classical` removes
+// the record (until a login negotiates the hybrid again). Each host and
+// port has its own line, a jump host included. Owner-only (0600) like the
+// pins, and the changes are in the pin history.
+// ============================================================================
+
+Str pq_path() { return "/pq_hosts"; }
+
+// The record for `token` ("" when there is none). A file that exists but
+// cannot be read counts as a record for every host: what it would have
+// said is unknown, and the safe reading of it is the strict one.
+@requires(filesystem(readonly), environment)
+pub Str pq_record_of(Str token) {
+    Str path = pylon_home() + pq_path();
+    if (!filesystem.exists(path)) { return ""; }
+    Str all = filesystem.read_all(path);
+    if (str_len(all) == 0 && filesystem.size(path) != 0) { return token + " require (" + path + " cannot be read)"; }
+    return pq_find(str_split(all, "\n"), token, 0);
+}
+
+Str pq_find(List(Str) ls, Str token, Int i) {
+    if (i >= ls.len()) { return ""; }
+    List(Str) f = str_split(str_trim(ls[i]), " ");
+    if (f.len() >= 2 && f[0] == token && f[1] == "require") { return str_trim(ls[i]); }
+    return pq_find(ls, token, i + 1);
+}
+
+@requires(filesystem(readonly), environment)
+pub Bool pq_required(Str token) { return str_len(pq_record_of(token)) > 0; }
+
+// The day a record was made ("" when it does not say).
+pub Str pq_since(Str record) { return field(str_split(record, " "), "since=", 2); }
+
+// Record that `token` requires the hybrid (by "login" or "principal"),
+// replacing any record for it. False when the file cannot be written, or
+// exists and cannot be read (rewriting it would drop the other records).
+@requires(filesystem, environment, clock(readonly))
+pub Bool pq_require(Str token, Str by) {
+    if (!host_ok(token)) { return false; }
+    Str dir = pylon_home();
+    _ = filesystem.create_dir(dir);
+    Str path = dir + pq_path();
+    Str had = if (filesystem.exists(path)) { filesystem.read_all(path) } else { "" };
+    if (filesystem.exists(path) && str_len(had) == 0 && filesystem.size(path) != 0) { return false; }
+    Str kept = str_join(other_lines(str_split(had, "\n"), token, 0, []), "\n");
+    Str line = token + " require since=" + today() + " by=" + safe_word(by);
+    Bool ok = filesystem.write_secret(path, bytes_u8(bytes_of((if (str_len(kept) > 0) { kept + "\n" } else { "" }) + line + "\n")));
+    _ = history("pq-required", token, "-", "by " + safe_word(by));
+    return ok;
+}
+
+// Remove the record for `token`: classical key exchange is accepted again.
+@requires(filesystem, environment, clock(readonly))
+pub Bool pq_allow_classical(Str token) {
+    Str path = pylon_home() + pq_path();
+    if (!filesystem.exists(path)) { return true; }
+    Str had = filesystem.read_all(path);
+    if (str_len(had) == 0 && filesystem.size(path) != 0) { return false; }
+    List(Str) kept = other_lines(str_split(had, "\n"), token, 0, []);
+    Bool ok = filesystem.write_secret(path, bytes_u8(bytes_of(if (kept.len() > 0) { str_join(kept, "\n") + "\n" } else { "" })));
+    _ = history("pq-allow-classical", token, "-", "");
+    return ok;
 }

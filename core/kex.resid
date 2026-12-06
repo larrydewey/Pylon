@@ -27,6 +27,12 @@ pub List(Str) our_kex() { return ["mlkem768x25519-sha256", "curve25519-sha256", 
 
 pub Bool is_hybrid(Str kex) { return kex == "mlkem768x25519-sha256"; }
 
+// The post-quantum hybrid alone: all Pylon offers to a host that must use
+// it (one that negotiated it before, or --require-pq), and in a rekey of a
+// connection that began with it. A server without it then has no common
+// method, so no classical exchange can be negotiated, by either side.
+pub List(Str) pq_kex() { return ["mlkem768x25519-sha256"]; }
+
 pub List(Str) our_host_key_algs() {
     return ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "rsa-sha2-512", "rsa-sha2-256"];
 }
@@ -79,8 +85,10 @@ List(Str) pick_algs(List(Str) algs, List(Str) types, Bool want, Int i, List(Str)
 // countermeasure); both are pseudo-algorithms that are never chosen.
 // The MAC lists are empty: every offered cipher is an AEAD, for which
 // no MAC is negotiated.
-pub List(Int) kexinit_payload(List(Str) host_algs, Bool first) {
-    List(Str) kex = if (first) { our_kex().concat(["ext-info-c", "kex-strict-c-v00@openssh.com"]) } else { our_kex() };
+// `kexes` is what is offered: our_kex(), or pq_kex() where the hybrid is
+// required.
+pub List(Int) kexinit_payload(List(Str) kexes, List(Str) host_algs, Bool first) {
+    List(Str) kex = if (first) { kexes.concat(["ext-info-c", "kex-strict-c-v00@openssh.com"]) } else { kexes };
     return [msg_kexinit()].concat(random_bytes(16))
         .concat(name_list(kex))
         .concat(name_list(host_algs))
@@ -115,8 +123,8 @@ pub Peer parse_kexinit(List(Int) p) {
 
 pub type Chosen = { Str err; Str kex; Str hostkey; Str c2s; Str s2c; Bool strict; Bool ext_info; };
 
-pub Chosen choose(Peer s, List(Str) host_algs, Bool first) {
-    Str kex = first_common(our_kex(), s.kex);
+pub Chosen choose(Peer s, List(Str) kexes, List(Str) host_algs, Bool first) {
+    Str kex = first_common(kexes, s.kex);
     Str hk = first_common(host_algs, s.hostkey);
     Str c2s = first_common(our_ciphers(), s.c2s);
     Str s2c = first_common(our_ciphers(), s.s2c);

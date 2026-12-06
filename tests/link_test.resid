@@ -9,27 +9,32 @@ import "../core/link.resid";
 
 type Pair = { SessionKeys c; SessionKeys s; };
 
+List(Int) hk() { return sstring(bytes_of("ssh-ed25519")).concat(sstring(sha256_bytes(bytes_of("host")))); }
+List(Int) hh() { return sha256_bytes(bytes_of("exchange hash")); }
+
+// A bootstrap and n handshakes over it; the last pair of keys.
+type Booted = { BootC bc; Static st; Boot cb; Boot sb; };
+
 @requires(declassify)
-Pair key_pair() {
+Booted booted() {
     BootC bc = boot_client_new();
     Static st = static_new();
-    BootS served = boot_serve(boot_hello(bc), st, 40123);
-    Boot cb = boot_finish(bc, served.reply);
-    Pending p = hs_init(cb, bc.c, 1000000000);
-    Answered a = hs_respond(served.boot, st, p.pkt);
-    return Pair {.c = hs_finish(cb, bc.c, p, a.resp), .s = a.keys};
+    BootS served = boot_serve(boot_hello(bc, hh(), hk()), st, 40123, [hk()]);
+    return Booted {.bc = bc, .st = st, .cb = boot_finish(bc, hh(), hk(), served.reply), .sb = served.boot};
 }
 
 @requires(declassify)
-SessionKeys client_keys() {
-    BootC bc = boot_client_new();
-    Static s = static_new();
-    BootS served = boot_serve(boot_hello(bc), s, 40123);
-    Boot cb = boot_finish(bc, served.reply);
-    Pending p = hs_init(cb, bc.c, 1000000000);
-    Answered a = hs_respond(served.boot, s, p.pkt);
-    return hs_finish(cb, bc.c, p, a.resp);
+Pair shake(Booted b, Int ctr) {
+    Pending p = hs_init(b.cb, b.bc.c, ctr, 1000000000);
+    Answered a = hs_respond(b.sb, b.st, p.pkt);
+    return Pair {.c = hs_finish(b.cb, b.bc.c, p, a.resp), .s = a.keys};
 }
+
+@requires(declassify)
+Pair key_pair() { return shake(booted(), 1); }
+
+@requires(declassify)
+SessionKeys client_keys() { return key_pair().c; }
 
 List(Int) data_frame(Int sid, Int off, List(Int) b) { return [2].concat(u32_be(sid)).concat(u64_be(off)).concat(b); }
 
@@ -89,23 +94,102 @@ Int drain_some(Int fd, Int n, Int got) {
 // A datagram as the runtime gives it: IPv4 source, port, packet.
 List(Int) dgram(List(Int) addr, Int port, List(Int) pkt) { return [4].concat(addr).concat([port / 256, port % 256]).concat(pkt); }
 
+// What pylond sent to an address, found by sealing nothing: the test
+// reads the link's frames from its path state instead (no sockets here).
+
 @requires(network, declassify)
-test "pylond follows the client's newest packet, not a late or raced copy" {
+test "pylond moves to a new address only once the client answers from it" {
     Pair k = key_pair();
-    Link l0 = link_new(true, -1, [10, 0, 0, 1], 1000, k.s, 0);
+    Link l0 = link_offer(link_new(true, -1, [0, 0, 0, 0], 0, keys_bad(), 0), [10, 0, 0, 1], 1000, k.s, 0);
+    expect(hex_encode(l0.addr)).toEqual("0a000001");
+    // The first packet under the offered keys makes them current.
+    Link l1 = link_input(l0, dgram([10, 0, 0, 1], 1000, data_seal(k.c, 0, [6])), 1);
+    expect(l1.k.ok && l1.nexts.len() == 0).toBe(true);
     List(Int) b = [10, 0, 0, 2];
     List(Int) a = [10, 0, 0, 3];
-    // Counter 6 from B: the link moves to B.
-    Link l1 = link_input(l0, dgram(b, 2000, data_seal(k.c, 6, [6])), 1);
-    expect(hex_encode(l1.addr)).toEqual(hex_encode(b));
-    // Counter 5 (older, still in the window) from A: taken, but no move.
-    Link l2 = link_input(l1, dgram(a, 3000, data_seal(k.c, 5, [6])), 2);
-    expect(l2.last_rx).toEqual(2);
-    expect(hex_encode(l2.addr)).toEqual(hex_encode(b));
-    expect(l2.port).toEqual(2000);
-    // Counter 7 from A: newest, the link moves.
-    Link l3 = link_input(l2, dgram(a, 3000, data_seal(k.c, 7, [6])), 3);
-    expect(hex_encode(l3.addr)).toEqual(hex_encode(a));
+    // Counter 6 from B: challenged, not followed.
+    Link l2 = link_input(l1, dgram(b, 2000, data_seal(k.c, 6, [6])), 2);
+    expect(hex_encode(l2.addr)).toEqual("0a000001");
+    expect(hex_encode(l2.path.addr)).toEqual(hex_encode(b));
+    expect(l2.path.token.len()).toEqual(8);
+    // A response with the wrong token, or from another address: no move.
+    Link l3 = link_input(l2, dgram(b, 2000, data_seal(k.c, 7, [18, 1, 2, 3, 4, 5, 6, 7, 8])), 3);
+    expect(hex_encode(l3.addr)).toEqual("0a000001");
+    Link l4 = link_input(l3, dgram(a, 3000, data_seal(k.c, 8, [18].concat(l3.path.token))), 4);
+    expect(hex_encode(l4.addr)).toEqual("0a000001");
+    // A late packet (counter 5) from A moves nothing and challenges nothing.
+    Link l5 = link_input(l4, dgram(a, 3000, data_seal(k.c, 5, [6])), 5);
+    expect(hex_encode(l5.path.addr)).toEqual(hex_encode(l4.path.addr));
+    // A's own answer to A's challenge: the link moves to A.
+    Link l6 = link_input(l5, dgram(a, 3000, data_seal(k.c, 9, [18].concat(l5.path.token))), 200000000);
+    expect(hex_encode(l6.addr)).toEqual(hex_encode(a));
+    expect(l6.port).toEqual(3000);
+    expect(l6.path.token.len()).toEqual(0);
+}
+
+// REVIEW PR-3: pylond keeps the keys it offered until the client uses
+// them, so a client that completes with an older response of several is
+// still understood, and pylond's old keys keep working until then.
+@requires(network, declassify)
+test "key slots: offered keys are promoted by the client's first packet under them" {
+    Booted bt = booted();
+    Pair k1 = shake(bt, 1);
+    Link l0 = link_offer(link_new(true, -1, [0, 0, 0, 0], 0, keys_bad(), 0), [10, 0, 0, 1], 1000, k1.s, 0);
+    Link l1 = link_input(l0, dgram([10, 0, 0, 1], 1000, data_seal(k1.c, 0, [6])), 1);
+    // Two rekeys answered; the client finishes with the first of them.
+    Pair k2 = shake(bt, 2);
+    Pair k3 = shake(bt, 3);
+    Link l2 = link_offer(link_offer(l1, [9, 9, 9, 9], 9, k2.s, 2), [9, 9, 9, 9], 9, k3.s, 3);
+    expect(l2.nexts.len()).toEqual(2);
+    expect(hex_encode(l2.addr)).toEqual("0a000001");
+    // Still on k1 until then (pylond sends under it).
+    expect(l2.k.my_idx).toEqual(k1.s.my_idx);
+    Link l3 = link_input(l2, dgram([10, 0, 0, 1], 1000, data_seal(k2.c, 0, [6])), 4);
+    expect(l3.k.my_idx).toEqual(k2.s.my_idx);
+    expect(l3.prev.k.my_idx).toEqual(k1.s.my_idx);
+    expect(l3.nexts.len()).toEqual(0);
+    // A late packet under k1 is still taken.
+    Link l4 = link_input(l3, dgram([10, 0, 0, 1], 1000, data_seal(k1.c, 1, [6])), 5);
+    expect(l4.last_rx).toEqual(5);
+    // Offers expire with the keys' lifetime.
+    Link l5 = link_offer(l4, [9, 9, 9, 9], 9, k3.s, 6);
+    expect(link_input(l5, dgram([10, 0, 0, 1], 1000, data_seal(k3.c, 0, [6])), 6 + key_life_ns() + 1).k.my_idx).toEqual(k2.s.my_idx);
+}
+
+// REVIEW PR-6: while the client chaffs, a terminal's frames leave pylond
+// one per 20 ms tick, and chaff fills the ticks without one.
+@requires(network, declassify)
+test "keystroke shaping: a terminal's frames wait for pylond's ticks" {
+    Pair k = key_pair();
+    Int udp = resid_udp_bind_at("127.0.0.1", 0);
+    Link l0 = link_offer(link_new(true, udp, [0, 0, 0, 0], 0, keys_bad(), 0), [127, 0, 0, 1], 9, k.s, 0);
+    Link l1 = link_input(l0, dgram([127, 0, 0, 1], 9, data_seal(k.c, 0, [7, 0, 0, 0, 1, 0, 24, 0, 80])), 1000);
+    expect(l1.streams.len()).toEqual(1);
+    // Chaff from the client: shaping starts.
+    Link l2 = link_input(l1, dgram([127, 0, 0, 1], 9, data_seal(k.c, 1, [6, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])), 2000);
+    expect(l2.sh.until > 2000).toBe(true);
+    Int sent = l2.tx_ctr;
+    Link l3 = push_bytes(l2, 1, bytes_of("a"), 3000);
+    expect(l3.tx_ctr).toEqual(sent);
+    expect(l3.sh.q.len()).toEqual(1);
+    Link l4 = link_tick(l3, l3.sh.tick);
+    expect(l4.tx_ctr).toEqual(sent + 1);
+    expect(l4.sh.q.len()).toEqual(0);
+    // The next tick with nothing held: chaff.
+    Link l5 = link_tick(l4, l4.sh.tick);
+    expect(l5.tx_ctr).toEqual(sent + 2);
+    // Shaping over: frames go at once again.
+    Link l6 = push_bytes(l5, 1, bytes_of("b"), 2000 + 3000000000);
+    expect(l6.tx_ctr).toEqual(sent + 3);
+    _ = resid_tcp_close(udp);
+}
+
+// PR-1: BYE ends the client's link with its reason.
+@requires(network, declassify)
+test "BYE ends the client's link with the reason" {
+    Pair k = key_pair();
+    Link l = link_input(link_new(false, -1, [10, 0, 0, 1], 1000, k.c, 0), dgram([10, 0, 0, 1], 1000, data_seal(k.s, 0, [19, 1])), 1);
+    expect(str_contains(l.err, "12 hours")).toBe(true);
 }
 
 @requires(network, declassify)

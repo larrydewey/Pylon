@@ -1,7 +1,7 @@
 // A Pylon protocol link (SPEC 9, 11): reliable streams over the UDP
 // session that core/proto.resid sets up, for both ends. EXPERIMENTAL, as
-// proto.resid. It carries port forwards and terminal sessions; rekeying is
-// not implemented yet.
+// proto.resid. It carries port forwards and terminal sessions; the
+// handshakes that rekey it run in core/pyclient.resid and cli/pylond.resid.
 //
 // One frame per datagram, inside an authenticated data packet:
 //   OPEN   1 | sid (4) | port (2) | host length (1) | host   client -> pylond
@@ -24,6 +24,9 @@
 //   LISTENING 14 | port (4) | ok (1)                         pylond -> client
 //   CONNECT 15 | sid (4) | port (2)                          pylond -> client
 //   FILE   16 | sid (4) | op (1) | flags (1) | path          client -> pylond
+//   PATH_CHALLENGE 17 | token (8)                            pylond -> client
+//   PATH_RESPONSE  18 | token (8)                            client -> pylond
+//   BYE    19 | reason (1)                                   pylond -> client
 // LIST and SESSIONS, LISTEN and LISTENING are not acknowledged: the client
 // asks again until it has an answer for its nonce (port).
 // OPEN, CONNECT and FILE are confirmed by the peer's ACK (offset 0) or by
@@ -41,7 +44,8 @@
 // network, and the client never holds the right to start processes.
 //
 // Roaming: pylond answers to the address of the latest packet that
-// authenticated, so a client that moves (Wi-Fi to cellular, a NAT that
+// authenticated, once the client has shown it receives there (a path
+// challenge), so a client that moves (Wi-Fi to cellular, a NAT that
 // rebinds) continues without a new handshake.
 
 import "crypto.resid";
@@ -73,10 +77,30 @@ pub type St = { Int id; Int fd; Int acked; List(UInt(8)) unacked; Int skip; Int 
 pub type Ev = { List(List(Int)) shells; List(List(Int)) resizes; List(List(Int)) exits; List(List(Int)) attaches; List(List(Int)) lists; List(List(Int)) sessions;
     List(List(Int)) connects; List(List(Int)) listens; List(List(Int)) listening; List(List(Int)) files; };
 
+// The link's keys: k, its replay window win and when it was made (keyed)
+// are the current ones, under which it sends. prev: the ones before, still
+// taken for a while (packets the peer sent before it switched). nexts
+// (pylond): keys from handshakes it answered whose initiator has not yet
+// sent under them; the first packet under one makes it current (key
+// confirmation), so pylond never switches on an answer the client did not
+// receive (REVIEW PR-3).
+// path (pylond): an address the client's newest packets come from, not yet
+// shown to receive there: the challenge sent to it and when (REVIEW PR-2).
+// sh (pylond): keystroke shaping, while the client chaffs (REVIEW PR-6).
 pub type Link = {
     Bool server; Int udp; List(Int) addr; Int port; SessionKeys k; Int tx_ctr; Window win;
     List(St) streams; Int next_sid; Int last_rx; Int last_tx; Str err; Ev ev; Int keyed;
+    Slot prev; List(Slot) nexts; Path path; Shape sh;
 };
+
+pub type Slot = { SessionKeys k; Window win; Int at; };
+pub type Path = { List(Int) addr; Int port; List(Int) token; Int sent; };
+// until: shaping lasts while the client's keystrokes or chaff keep coming;
+// tick: the next 20 ms tick; q: frames held for the ticks.
+pub type Shape = { Int until; Int tick; List(List(Int)) q; };
+
+Slot slot_none() { return Slot {.k = keys_bad(), .win = window_new(), .at = 0}; }
+Path path_none() { return Path {.addr = [], .port = 0, .token = [], .sent = 0}; }
 
 Ev ev_none() { return Ev {.shells = [], .resizes = [], .exits = [], .attaches = [], .lists = [], .sessions = [], .connects = [], .listens = [], .listening = [], .files = []}; }
 
@@ -94,35 +118,66 @@ Link ev_add(Link l, Int kind, List(Int) v) {
 
 pub Link link_new(Bool server, Int udp, List(Int) addr, Int port, SessionKeys k, Int now) {
     return Link {.server = server, .udp = udp, .addr = addr, .port = port, .k = k, .tx_ctr = 0, .win = window_new(),
-        .streams = [], .next_sid = if (server) { 2 } else { 1 }, .last_rx = now, .last_tx = now, .err = "", .ev = ev_none(), .keyed = now};
+        .streams = [], .next_sid = if (server) { 2 } else { 1 }, .last_rx = now, .last_tx = now, .err = "", .ev = ev_none(), .keyed = now,
+        .prev = slot_none(), .nexts = [], .path = path_none(), .sh = Shape {.until = 0, .tick = 0, .q = []}};
 }
 
 Link with_streams(Link l, List(St) ss) {
     return Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = l.k, .tx_ctr = l.tx_ctr, .win = l.win,
-        .streams = ss, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed};
+        .streams = ss, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed, .prev = l.prev, .nexts = l.nexts, .path = l.path, .sh = l.sh};
 }
 
 Link with_ev(Link l, Ev e) {
     return Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = l.k, .tx_ctr = l.tx_ctr, .win = l.win,
-        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = e, .keyed = l.keyed};
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = e, .keyed = l.keyed, .prev = l.prev, .nexts = l.nexts, .path = l.path, .sh = l.sh};
 }
 
 pub Link link_err(Link l, Str e) {
     return Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = l.k, .tx_ctr = l.tx_ctr, .win = l.win,
-        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = e, .ev = l.ev, .keyed = l.keyed};
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = e, .ev = l.ev, .keyed = l.keyed, .prev = l.prev, .nexts = l.nexts, .path = l.path, .sh = l.sh};
 }
 
 // The same streams over a new local socket (the client moved).
 pub Link link_moved(Link l, Int udp) {
     return Link {.server = l.server, .udp = udp, .addr = l.addr, .port = l.port, .k = l.k, .tx_ctr = l.tx_ctr, .win = l.win,
-        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed};
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed, .prev = l.prev, .nexts = l.nexts, .path = l.path, .sh = l.sh};
 }
 
 // The same streams under keys from a new handshake, to the peer at addr:port.
-pub Link link_rekeyed(Link l, List(Int) addr, Int port, SessionKeys k, Int now) {
-    return Link {.server = l.server, .udp = l.udp, .addr = addr, .port = port, .k = k, .tx_ctr = 0, .win = window_new(),
-        .streams = l.streams, .next_sid = l.next_sid, .last_rx = now, .last_tx = now, .err = "", .ev = l.ev, .keyed = now};
+// The client: keys from a handshake it completed become current at once
+// (the old ones are kept to take what pylond sent under them until it
+// switches), and a PING goes straight away under them: that first packet
+// is what makes pylond switch (key confirmation).
+@requires(network, declassify)
+pub Link link_switch(Link l, SessionKeys k, Int now) {
+    Link l1 = Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = k, .tx_ctr = 0, .win = window_new(),
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = now, .last_tx = now, .err = "", .ev = l.ev, .keyed = now,
+        .prev = if (l.k.ok) { Slot {.k = l.k, .win = l.win, .at = l.keyed} } else { slot_none() }, .nexts = [], .path = l.path, .sh = l.sh};
+    return send_now(l1, [6], now);
 }
+
+// pylond: keys from a handshake it answered, held until the client sends
+// under them (the newest three; older offers expire with key_life_ns).
+// The link moves to the init's source only when it has no address yet
+// (its first handshake): later, an init never moves it (REVIEW PR-2;
+// the client's next packet from a new address is challenged).
+pub Link link_offer(Link l, List(Int) addr, Int port, SessionKeys k, Int now) {
+    List(Slot) live = live_slots(l.nexts, 0, now, []);
+    List(Slot) ns = live.concat([Slot {.k = k, .win = window_new(), .at = now}]);
+    Bool first = l.port == 0;
+    return Link {.server = l.server, .udp = l.udp, .addr = if (first) { addr } else { l.addr }, .port = if (first) { port } else { l.port }, .k = l.k, .tx_ctr = l.tx_ctr, .win = l.win,
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed,
+        .prev = l.prev, .nexts = if (ns.len() > 3) { ns[ns.len() - 3..ns.len()] } else { ns }, .path = l.path, .sh = l.sh};
+}
+
+List(Slot) live_slots(List(Slot) ss, Int i, Int now, List(Slot) acc) {
+    if (i >= ss.len()) { return acc; }
+    return live_slots(ss, i + 1, now, if (now - ss[i].at <= key_life_ns()) { acc.concat([ss[i]]) } else { acc });
+}
+
+// Every receiver index the link answers to (pylond keeps them unique).
+pub List(Int) link_indices(Link l) { return [l.k.my_idx, l.prev.k.my_idx].concat(slot_idx(l.nexts, 0, [])); }
+List(Int) slot_idx(List(Slot) ss, Int i, List(Int) acc) { if (i >= ss.len()) { return acc; } return slot_idx(ss, i + 1, acc.concat([ss[i].k.my_idx])); }
 
 // The events, handed to the program once.
 pub Ev events(Link l) { return l.ev; }
@@ -134,10 +189,91 @@ pub Link events_taken(Link l) { return with_ev(l, ev_none()); }
 
 @requires(network, declassify)
 pub Link send_frame(Link l, List(Int) frame, Int now) {
+    // While pylond shapes (the client is typing), a terminal's frames wait
+    // for the next 20 ms tick (link_tick).
+    if (l.server && now < l.sh.until && shaped(l, frame)) {
+        return Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = l.k, .tx_ctr = l.tx_ctr, .win = l.win,
+            .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed, .prev = l.prev, .nexts = l.nexts, .path = l.path,
+            .sh = Shape {.until = l.sh.until, .tick = l.sh.tick, .q = l.sh.q.concat([frame])}};
+    }
+    return send_now(l, frame, now);
+}
+
+// A frame sealed and sent at once, to the link's address.
+@requires(network, declassify)
+Link send_now(Link l, List(Int) frame, Int now) { return send_to(l, l.addr, l.port, frame, now); }
+
+@requires(network, declassify)
+Link send_to(Link l, List(Int) addr, Int port, List(Int) frame, Int now) {
     List(Int) pkt = data_seal(l.k, l.tx_ctr, frame);
-    _ = resid_udp_send_to(l.udp, l.addr, l.port, pkt);
+    _ = resid_udp_send_to(l.udp, addr, port, pkt);
     return Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = l.k, .tx_ctr = l.tx_ctr + 1, .win = l.win,
-        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = now, .err = l.err, .ev = l.ev, .keyed = l.keyed};
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = now, .err = l.err, .ev = l.ev, .keyed = l.keyed, .prev = l.prev, .nexts = l.nexts, .path = l.path, .sh = l.sh};
+}
+
+// A terminal's DATA, ACK or FIN (an external stream's): what keystrokes
+// and their echoes look like on the wire.
+Bool shaped(Link l, List(Int) f) {
+    if (f.len() < 5 || (f[0] != 2 && f[0] != 3 && f[0] != 4)) { return false; }
+    Int i = find(l.streams, be32(f, 1), 0);
+    return i >= 0 && l.streams[i].ext;
+}
+
+// ============================================================================
+// Keystroke shaping (pylond; REVIEW PR-6)
+// ============================================================================
+
+// The client sends keystrokes on 20 ms ticks, with chaff on the ticks it
+// has none (SPEC 5, 9.4); without the same here, the echo of each key
+// would leave pylond a round trip after the key and give away what the
+// client hides. So while the client's keys or chaff keep coming (and two
+// seconds after), pylond sends a terminal's frames on its own 20 ms ticks,
+// one a tick, and chaff of the same sealed size on a tick with none. More
+// than two frames waiting is output, not an echo (a command's result): it
+// goes at once.
+Int tick_ns() { return 20000000; }
+Int shape_ns() { return 2000000000; }
+
+// The client's packet was a keystroke or chaff: shaping goes on.
+Link shape_on(Link l, List(Int) f, Int now) {
+    Bool keys = (f.len() == 14 && f[0] == 6) || (f.len() > 13 && f[0] == 2 && shaped(l, f));
+    if (!l.server || !keys) { return l; }
+    Bool was = now < l.sh.until;
+    return Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = l.k, .tx_ctr = l.tx_ctr, .win = l.win,
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed, .prev = l.prev, .nexts = l.nexts, .path = l.path,
+        .sh = Shape {.until = now + shape_ns(), .tick = if (was) { l.sh.tick } else { now + tick_ns() }, .q = l.sh.q}};
+}
+
+Link with_q(Link l, Int tick, List(List(Int)) q) {
+    return Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = l.k, .tx_ctr = l.tx_ctr, .win = l.win,
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed, .prev = l.prev, .nexts = l.nexts, .path = l.path,
+        .sh = Shape {.until = l.sh.until, .tick = tick, .q = q}};
+}
+
+@requires(network, declassify)
+Link send_all_now(Link l, List(List(Int)) fs, Int i, Int now) {
+    if (i >= fs.len()) { return l; }
+    return send_all_now(send_now(l, fs[i], now), fs, i + 1, now);
+}
+
+// One pass of pylond's loop: the tick's frame (or chaff) when it is due;
+// everything held once shaping ends or output piles up.
+@requires(network, declassify)
+pub Link link_tick(Link l, Int now) {
+    if (!l.server || (l.sh.q.len() == 0 && now >= l.sh.until)) { return l; }
+    if (now >= l.sh.until || l.sh.q.len() > 2) { return send_all_now(with_q(l, l.sh.tick, []), l.sh.q, 0, now); }
+    if (now < l.sh.tick) { return l; }
+    Int nxt = if (now - l.sh.tick > 5 * tick_ns()) { now + tick_ns() } else { l.sh.tick + tick_ns() };
+    if (l.sh.q.len() == 0) { return send_now(with_q(l, nxt, []), [6].concat(random_bytes(13)), now); }
+    return send_now(with_q(l, nxt, l.sh.q[1..l.sh.q.len()]), l.sh.q[0], now);
+}
+
+// How long pylond's loop may wait for this link (ms): to its next tick
+// while it shapes.
+pub Int link_wait_ms(Link l, Int now) {
+    if (!l.server || (l.sh.q.len() == 0 && now >= l.sh.until)) { return 100; }
+    Int ms = (l.sh.tick - now) / 1000000;
+    return if (ms < 1) { 1 } else { if (ms > 100) { 100 } else { ms } };
 }
 
 List(Int) u16(Int v) { return [(v >> 8) & 255, v & 255]; }
@@ -245,7 +381,7 @@ pub Link open_stream_as(Link l, Int fd, Str host, Int port, Bool socks, Int now)
     Link l2 = send_frame(l, f, now);
     Link l3 = with_streams(l2, l2.streams.concat([st_opening(st_new(sid, fd, now), f, socks)]));
     return Link {.server = l3.server, .udp = l3.udp, .addr = l3.addr, .port = l3.port, .k = l3.k, .tx_ctr = l3.tx_ctr, .win = l3.win,
-        .streams = l3.streams, .next_sid = sid + 2, .last_rx = l3.last_rx, .last_tx = l3.last_tx, .err = l3.err, .ev = l3.ev, .keyed = l3.keyed};
+        .streams = l3.streams, .next_sid = sid + 2, .last_rx = l3.last_rx, .last_tx = l3.last_tx, .err = l3.err, .ev = l3.ev, .keyed = l3.keyed, .prev = l3.prev, .nexts = l3.nexts, .path = l3.path, .sh = l3.sh};
 }
 
 // A terminal on pylond (the client): SHELL, then an external stream.
@@ -256,7 +392,7 @@ pub Link open_shell(Link l, Int rows, Int cols, Int now) {
     Link l2 = send_frame(l, f_shell(sid, rows, cols), now);
     Link l3 = with_streams(l2, l2.streams.concat([st_new(sid, -1, now)]));
     return Link {.server = l3.server, .udp = l3.udp, .addr = l3.addr, .port = l3.port, .k = l3.k, .tx_ctr = l3.tx_ctr, .win = l3.win,
-        .streams = l3.streams, .next_sid = sid + 2, .last_rx = l3.last_rx, .last_tx = l3.last_tx, .err = l3.err, .ev = l3.ev, .keyed = l3.keyed};
+        .streams = l3.streams, .next_sid = sid + 2, .last_rx = l3.last_rx, .last_tx = l3.last_tx, .err = l3.err, .ev = l3.ev, .keyed = l3.keyed, .prev = l3.prev, .nexts = l3.nexts, .path = l3.path, .sh = l3.sh};
 }
 
 // Attach to a session pylond keeps (the client): ATTACH, then an
@@ -268,7 +404,7 @@ pub Link attach(Link l, Int session, Int rows, Int cols, Int now) {
     Link l2 = send_frame(l, f, now);
     Link l3 = with_streams(l2, l2.streams.concat([st_new(sid, -1, now)]));
     return Link {.server = l3.server, .udp = l3.udp, .addr = l3.addr, .port = l3.port, .k = l3.k, .tx_ctr = l3.tx_ctr, .win = l3.win,
-        .streams = l3.streams, .next_sid = sid + 2, .last_rx = l3.last_rx, .last_tx = l3.last_tx, .err = l3.err, .ev = l3.ev, .keyed = l3.keyed};
+        .streams = l3.streams, .next_sid = sid + 2, .last_rx = l3.last_rx, .last_tx = l3.last_tx, .err = l3.err, .ev = l3.ev, .keyed = l3.keyed, .prev = l3.prev, .nexts = l3.nexts, .path = l3.path, .sh = l3.sh};
 }
 
 // Ask pylond for its sessions (answered with SESSIONS for this nonce).
@@ -292,7 +428,7 @@ pub Link connect_back(Link l, Int fd, Int port, Int now) {
     Link l2 = send_frame(l, f, now);
     Link l3 = with_streams(l2, l2.streams.concat([st_opening(st_new(sid, fd, now), f, false)]));
     return Link {.server = l3.server, .udp = l3.udp, .addr = l3.addr, .port = l3.port, .k = l3.k, .tx_ctr = l3.tx_ctr, .win = l3.win,
-        .streams = l3.streams, .next_sid = sid + 2, .last_rx = l3.last_rx, .last_tx = l3.last_tx, .err = l3.err, .ev = l3.ev, .keyed = l3.keyed};
+        .streams = l3.streams, .next_sid = sid + 2, .last_rx = l3.last_rx, .last_tx = l3.last_tx, .err = l3.err, .ev = l3.ev, .keyed = l3.keyed, .prev = l3.prev, .nexts = l3.nexts, .path = l3.path, .sh = l3.sh};
 }
 
 // The client: a CONNECT it accepted (fd connected to the -R forward's
@@ -313,7 +449,7 @@ pub Link open_file(Link l, Int op, Int flags, List(Int) path, Int now) {
     Link l2 = send_frame(l, f, now);
     Link l3 = with_streams(l2, l2.streams.concat([st_opening(st_new(sid, -1, now), f, false)]));
     return Link {.server = l3.server, .udp = l3.udp, .addr = l3.addr, .port = l3.port, .k = l3.k, .tx_ctr = l3.tx_ctr, .win = l3.win,
-        .streams = l3.streams, .next_sid = sid + 2, .last_rx = l3.last_rx, .last_tx = l3.last_tx, .err = l3.err, .ev = l3.ev, .keyed = l3.keyed};
+        .streams = l3.streams, .next_sid = sid + 2, .last_rx = l3.last_rx, .last_tx = l3.last_tx, .err = l3.err, .ev = l3.ev, .keyed = l3.keyed, .prev = l3.prev, .nexts = l3.nexts, .path = l3.path, .sh = l3.sh};
 }
 
 // pylond: a FILE request it took on (the stream is confirmed).
@@ -495,6 +631,11 @@ pub Link on_frame(Link l, List(Int) f, Int now) {
     if (f.len() == 0) { return l; }
     Int t = f[0];
     if (t == 6) { return l; }
+    // A path challenge (the client answers from where it is); a response
+    // is pylond's (input_cur); BYE ends the client's link.
+    if (t == path_challenge_type()) { return if (!l.server && f.len() == 9) { send_now(l, [path_response_type()].concat(f[1..9]), now) } else { l }; }
+    if (t == path_response_type()) { return l; }
+    if (t == bye_type()) { return if (!l.server && f.len() == 2) { link_err(l, bye_reason(f[1])) } else { l }; }
     if (f.len() < 5) { return l; }
     Int sid = be32(f, 1);
     Int i = find(l.streams, sid, 0);
@@ -716,12 +857,54 @@ pub Drained drain(Link l, Int now, Int budget, List(List(Int)) other) {
 
 // Whether a received datagram (core/addr.resid) is a data packet for this
 // link's keys.
-pub Bool for_link(Link l, List(Int) d) { return dg_len(d) > 0 && l.k.ok && data_idx(dg_body(d)) == l.k.my_idx; }
+pub Bool for_link(Link l, List(Int) d) {
+    if (dg_len(d) == 0) { return false; }
+    Int idx = data_idx(dg_body(d));
+    return idx >= 0 && ((l.k.ok && idx == l.k.my_idx) || (l.prev.k.ok && idx == l.prev.k.my_idx) || slot_at(l.nexts, idx, 0) >= 0);
+}
+
+Int slot_at(List(Slot) ss, Int idx, Int i) {
+    if (i >= ss.len()) { return -1; }
+    if (ss[i].k.ok && ss[i].k.my_idx == idx) { return i; }
+    return slot_at(ss, idx, i + 1);
+}
 
 // One received datagram for this link: opened, checked against the replay
 // window, and its frame handled; dropped silently when it fails.
 @requires(network, declassify)
 pub Link link_input(Link l, List(Int) d, Int now) {
+    Int idx = data_idx(dg_body(d));
+    if (l.k.ok && idx == l.k.my_idx) { return input_cur(l, d, now); }
+    if (l.prev.k.ok && idx == l.prev.k.my_idx) { return input_prev(l, d, now); }
+    Int n = slot_at(l.nexts, idx, 0);
+    if (n < 0 || now - l.nexts[n].at > key_life_ns()) { return l; }
+    // pylond: the first packet under keys it offered makes them current.
+    DataIn o = data_open(l.nexts[n].k, dg_body(d));
+    if (!o.ok) { return l; }
+    Slot was = Slot {.k = l.k, .win = l.win, .at = l.keyed};
+    Link l1 = Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = l.nexts[n].k, .tx_ctr = 0, .win = window_new(),
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.nexts[n].at,
+        .prev = if (l.k.ok) { was } else { slot_none() }, .nexts = [], .path = l.path, .sh = l.sh};
+    return input_cur(l1, d, now);
+}
+
+// Under the keys before the current ones: taken (a packet sent before the
+// peer switched), never moving the link.
+@requires(network, declassify)
+Link input_prev(Link l, List(Int) d, Int now) {
+    if (now - l.prev.at > key_life_ns() + key_life_ns()) { return l; }
+    DataIn o = data_open(l.prev.k, dg_body(d));
+    if (!o.ok) { return l; }
+    Seen sn = window_take(l.prev.win, o.ctr);
+    if (!sn.fresh) { return l; }
+    Link l2 = Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = l.k, .tx_ctr = l.tx_ctr, .win = l.win,
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = now, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed,
+        .prev = Slot {.k = l.prev.k, .win = sn.w, .at = l.prev.at}, .nexts = l.nexts, .path = l.path, .sh = l.sh};
+    return on_frame(shape_on(l2, o.payload, now), o.payload, now);
+}
+
+@requires(network, declassify)
+Link input_cur(Link l, List(Int) d, Int now) {
     // Keys older than 3 minutes are refused (SPEC 9.5): a client rekeys
     // every 2 minutes.
     if (l.server && now - l.keyed > key_life_ns()) { return l; }
@@ -729,15 +912,56 @@ pub Link link_input(Link l, List(Int) d, Int now) {
     if (!o.ok) { return l; }
     Seen sn = window_take(l.win, o.ctr);
     if (!sn.fresh) { return l; }
-    // Roaming: pylond follows the client to the address it now sends from,
-    // on its newest packet only. A late or reordered one (or a copy raced
-    // ahead from another address) is taken, but does not move the link.
-    Bool roam = l.server && o.ctr > l.win.top;
-    List(Int) addr = if (roam) { dg_addr(d) } else { l.addr };
-    Int port = if (roam) { dg_port(d) } else { l.port };
-    Link l2 = Link {.server = l.server, .udp = l.udp, .addr = addr, .port = port, .k = l.k, .tx_ctr = l.tx_ctr, .win = sn.w,
-        .streams = l.streams, .next_sid = l.next_sid, .last_rx = now, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed};
-    return on_frame(l2, o.payload, now);
+    Link l2 = Link {.server = l.server, .udp = l.udp, .addr = l.addr, .port = l.port, .k = l.k, .tx_ctr = l.tx_ctr, .win = sn.w,
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = now, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed, .prev = l.prev, .nexts = l.nexts, .path = l.path, .sh = l.sh};
+    // Roaming (pylond): the client's newest packet from another address
+    // does not move the link at once; that address is challenged, and the
+    // link moves only once the client answers from it (PATH_RESPONSE with
+    // the challenge's token). Until then everything keeps going to the old
+    // address, and the new one gets at most one challenge a packet it
+    // sent, so a raced copy from a spoofed source cannot point the session
+    // at someone else (REVIEW PR-2). A late or reordered packet never
+    // moves it.
+    Bool newest = o.ctr > l.win.top;
+    Bool elsewhere = l.server && newest && !(same_bytes(dg_addr(d), l.addr) && dg_port(d) == l.port);
+    Link l3 = if (elsewhere) { roam(l2, dg_addr(d), dg_port(d), o.payload, now) } else { l2 };
+    return on_frame(shape_on(l3, o.payload, now), o.payload, now);
+}
+
+pub Int path_challenge_type() { return 17; }
+pub Int path_response_type() { return 18; }
+
+@requires(network, declassify)
+Link roam(Link l, List(Int) addr, Int port, List(Int) f, Int now) {
+    Bool cand = same_bytes(addr, l.path.addr) && port == l.path.port && l.path.token.len() == 8;
+    Bool answered = cand && f.len() == 9 && f[0] == path_response_type() && ct_equal(f[1..9], l.path.token);
+    if (answered) { return with_path(l, addr, port, path_none()); }
+    // A challenge, at most every 100 ms to the same address, and a new
+    // token for a new address.
+    if (cand && now - l.path.sent < 100000000) { return l; }
+    List(Int) token = if (cand) { l.path.token } else { random_bytes(8) };
+    Link l1 = with_path(l, l.addr, l.port, Path {.addr = addr, .port = port, .token = token, .sent = now});
+    return send_to(l1, addr, port, [path_challenge_type()].concat(token), now);
+}
+
+Link with_path(Link l, List(Int) addr, Int port, Path p) {
+    return Link {.server = l.server, .udp = l.udp, .addr = addr, .port = port, .k = l.k, .tx_ctr = l.tx_ctr, .win = l.win,
+        .streams = l.streams, .next_sid = l.next_sid, .last_rx = l.last_rx, .last_tx = l.last_tx, .err = l.err, .ev = l.ev, .keyed = l.keyed, .prev = l.prev, .nexts = l.nexts, .path = p, .sh = l.sh};
+}
+
+// BYE 19 | reason (1): pylond ends the link (1: the bootstrap's lifetime
+// is over, SPEC 10.4). Sent three times; the client stops with the reason.
+pub Int bye_type() { return 19; }
+
+@requires(network, declassify)
+pub Link send_bye(Link l, Int reason, Int now) {
+    List(Int) f = [bye_type(), reason];
+    return send_now(send_now(send_now(l, f, now), f, now), f, now);
+}
+
+pub Str bye_reason(Int r) {
+    return if (r == 1) { "pylond ended this connection: it is 12 hours old, and a connection lasts no longer without a fresh login" }
+        else { "pylond ended this connection" };
 }
 
 // Every stream's external end (pylond detaching a client: its terminals

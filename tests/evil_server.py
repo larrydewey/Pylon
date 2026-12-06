@@ -22,11 +22,19 @@ are answered with SUCCESS. Scenarios:
                        like Pylon's refusal
     flood-after-reply  after an exec's reply, data without end
     methods-token      refuses every key, naming a "method" that is a URL
+    silent-after-auth  after the login, reads everything and answers nothing
+                       (a peer that vanished: keepalives go unanswered)
+    rfwd-flood         answers tcpip-forward, then opens 100 forwarded-tcpip
+                       channels to that port at once and logs how many were
+                       confirmed and how many refused with reason 4
+    rfwd-slow          the same with 5 channels, logging how long the
+                       replies took (the destination never answers)
 """
 import os
 import socket
 import struct
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pq_server import Conn, derive, namelist, packet, s  # noqa: E402
@@ -134,6 +142,9 @@ def serve(c, hk, k_s, mode):
                 x.send(bytes([51]) + s("publickey,x\n  pylon authorize me@corp.example '" + FAKE_KEY + "'") + b"\x00")
             else:
                 x.send(bytes([52]))
+                if mode == "silent-after-auth":
+                    while True:
+                        x.recv()
         elif t == 90:                  # CHANNEL_OPEN
             _, i = rd_str(p, 1)
             remote = struct.unpack(">I", p[i:i + 4])[0]
@@ -168,8 +179,36 @@ def serve(c, hk, k_s, mode):
         elif t == 97 or t == 1:        # CHANNEL_CLOSE, DISCONNECT
             return
         elif t == 80:                  # GLOBAL_REQUEST
-            if p[1 + 4 + struct.unpack(">I", p[1:5])[0]]:
+            name, i = rd_str(p, 1)
+            if name == b"tcpip-forward" and mode in ("rfwd-flood", "rfwd-slow"):
+                _, j = rd_str(p, i + 1)
+                rfwd_open(x, struct.unpack(">I", p[j:j + 4])[0], 100 if mode == "rfwd-flood" else 5, mode)
+                return
+            if p[i]:
                 x.send(bytes([82]))
+
+
+def rfwd_open(x, port, n, mode):
+    """Accept the forward, then open n forwarded-tcpip channels to it at
+    once and count the replies: confirmations, and refusals by reason."""
+    x.send(bytes([81]))
+    x.c.sock.settimeout(90)
+    t0 = time.monotonic()
+    for k in range(n):
+        x.send(bytes([90]) + s("forwarded-tcpip") + struct.pack(">III", 1000 + k, 2 * 1024 * 1024, 32768)
+               + s("localhost") + struct.pack(">I", port) + s("127.0.0.1") + struct.pack(">I", 40000 + k))
+    confirmed, refused = 0, {}
+    while confirmed + sum(refused.values()) < n:
+        p = x.recv()
+        if p[0] == 91:
+            confirmed += 1
+        elif p[0] == 92:
+            reason = struct.unpack(">I", p[5:9])[0]
+            refused[reason] = refused.get(reason, 0) + 1
+    took = time.monotonic() - t0
+    print(f"{mode}: {confirmed} confirmed, " + ", ".join(f"{v} refused with reason {r}" for r, v in sorted(refused.items()))
+          + f", in {took:.0f} s", flush=True)
+    x.send(bytes([1]) + struct.pack(">I", 11) + s("done") + s(""))
 
 
 def main():

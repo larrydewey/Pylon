@@ -71,6 +71,7 @@ if [ "$PUSH" = 1 ]; then
     REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null)" || die "gh cannot tell which GitHub repository origin is"
 fi
 [ "$(git branch --show-current)" = master ] || die "not on master"
+grep -q "return \"$VERSION\";" core/version.resid || die "core/version.resid does not say $VERSION (pylon --version): set it in the commit to release"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "uncommitted changes: commit or stash them first"
 git fetch -q origin master pylond-log --tags || die "cannot fetch from origin"
 LOCAL="$(git rev-parse HEAD)"; REMOTE="$(git rev-parse origin/master)"

@@ -13,6 +13,7 @@ import "../core/link.resid";
 import "../core/forward.resid";
 import "../core/files.resid";
 import "../core/addr.resid";
+import "../core/hostkey.resid";
 
 // The command that stores pylond: a 0700 cache directory, a temporary
 // file checked against the hash, then renamed into place (SPEC 8.3). The
@@ -27,14 +28,34 @@ pub Str push_command(Str hash) {
 // (pylond refuses one it does not own or that others can enter): in the
 // user's runtime directory (XDG_RUNTIME_DIR, else /run/user/UID) when it
 // is theirs, and only without one in /tmp, where another user could take
-// the name first (then pylond refuses it and Pylon stays on SSH). Not under
-// ~/.cache: Resid refuses a socket path with a hidden component.
-pub Str run_command(Str hash, Int idle, Bool ephemeral, Bool unconfined) { return run_command_b(hash, idle, ephemeral, unconfined, false); }
+// the name first: then the command says so in pylond's refusal form
+// ("PYLONX" and the reason, which the client shows) and Pylon stays on
+// SSH. Not under ~/.cache: Resid refuses a socket path with a hidden
+// component.
+pub Str run_command(Str hash, Int idle, Bool ephemeral, Bool unconfined) { return run_command_b(hash, idle, ephemeral, unconfined, false, [], 0); }
 
-// busy: a test hook (PYLON_TEST_BUSY) that starts pylond always under load.
-pub Str run_command_b(Str hash, Int idle, Bool ephemeral, Bool unconfined, Bool busy) {
-    return "f=\"$HOME/.cache/pylon/pylond-" + hash + "\"; u=$(id -u); x=\"${XDG_RUNTIME_DIR:-/run/user/$u}\"; r=\"/tmp/pylon-$u\"; if [ -d \"$x\" ] && [ -O \"$x\" ]; then r=\"$x/pylon-$u\"; fi; (umask 077; mkdir -p \"$r\") && "
-        + "test \"$(sha256sum \"$f\" | cut -c1-64)\" = " + hash + " && exec \"$f\" serve --run \"$r\" --build " + hash + " --idle " + f"{idle}" + (if (ephemeral) { " --ephemeral" } else { "" }) + (if (unconfined) { " --allow-unconfined" } else { "" }) + (if (busy) { " --test-busy" } else { "" });
+// Test hooks: busy (PYLON_TEST_BUSY) starts pylond always under load;
+// host_keys (PYLON_TEST_HOST_KEYS) names the test sshd's host key files in
+// place of /etc/ssh's; lifetime (PYLON_TEST_LIFETIME_SECS) shortens a
+// connection's 12 hours. Host key paths reach the shell single-quoted, and
+// one with a quote in it is left out.
+pub Str run_command_b(Str hash, Int idle, Bool ephemeral, Bool unconfined, Bool busy, List(Str) host_keys, Int lifetime) {
+    return "f=\"$HOME/.cache/pylon/pylond-" + hash + "\"; u=$(id -u); x=\"${XDG_RUNTIME_DIR:-/run/user/$u}\"; r=\"/tmp/pylon-$u\"; if [ -d \"$x\" ] && [ -O \"$x\" ]; then r=\"$x/pylon-$u\"; fi; (umask 077; mkdir -p \"$r\"); "
+        + "if [ -L \"$r\" ] || ! [ -O \"$r\" ]; then printf 'PYLONX%s' \"$r belongs to another user, so pylond will not keep its sockets there (set XDG_RUNTIME_DIR to a directory of your own)\"; exit 1; fi; "
+        + "test \"$(sha256sum \"$f\" | cut -c1-64)\" = " + hash + " && exec \"$f\" serve --run \"$r\" --build " + hash + " --idle " + f"{idle}" + (if (ephemeral) { " --ephemeral" } else { "" }) + (if (unconfined) { " --allow-unconfined" } else { "" }) + (if (busy) { " --test-busy" } else { "" })
+        + host_key_args(host_keys, 0, "") + (if (lifetime > 0) { " --lifetime " + f"{lifetime}" } else { "" });
+}
+
+Str host_key_args(List(Str) ks, Int i, Str acc) {
+    if (i >= ks.len()) { return acc; }
+    Bool plain = str_len(ks[i]) > 0 && !str_contains(ks[i], "'");
+    return host_key_args(ks, i + 1, if (plain) { acc + " --host-key '" + ks[i] + "'" } else { acc });
+}
+
+// The host key the SSH connection verified, as a plain key blob (a host
+// certificate's certified key), for the bootstrap's binding (SPEC 9.7).
+pub List(Int) verified_host_key(Conn c) {
+    return if (is_cert_alg(c.host_alg)) { cert_of_blob(c.host_blob).key.blob } else { c.host_blob };
 }
 
 // The host's machine type (`uname -m`), for picking the pylond build:
@@ -74,41 +95,52 @@ pub Pushed push_pylond(Conn c0, List(Int) bin, Str hash) {
 pub type Started = { Conn c; Boot b; BootC bc; Str err; };
 
 @requires(network, declassify, clock(readonly))
-pub Started start_pylond(Conn c0, Str hash, Int idle, Bool ephemeral, Bool unconfined) { return start_pylond_b(c0, hash, idle, ephemeral, unconfined, false); }
+pub Started start_pylond(Conn c0, Str hash, Int idle, Bool ephemeral, Bool unconfined) { return start_pylond_b(c0, hash, idle, ephemeral, unconfined, false, [], 0); }
 
+// The bootstrap carries the SSH session's exchange hash and the host key
+// verified for it (SPEC 9.7): pylond refuses a host key not its host's,
+// and both go into the psk.
 @requires(network, declassify, clock(readonly))
-pub Started start_pylond_b(Conn c0, Str hash, Int idle, Bool ephemeral, Bool unconfined, Bool busy) {
+pub Started start_pylond_b(Conn c0, Str hash, Int idle, Bool ephemeral, Bool unconfined, Bool busy, List(Str) host_keys, Int lifetime) {
     BootC bc = boot_client_new();
+    List(Int) h = c0.sid;
+    List(Int) hk = verified_host_key(c0);
     Chan ch = open_session(c0);
-    if (!chan_ok(ch)) { return Started {.c = ch.c, .b = boot_finish(bc, []), .bc = bc, .err = ch.err}; }
-    Chan ex = exec(capturing(ch), run_command_b(hash, idle, ephemeral, unconfined, busy));
-    Chan sent = send_data(ex, boot_hello(bc));
+    if (!chan_ok(ch)) { return Started {.c = ch.c, .b = boot_finish(bc, h, hk, []), .bc = bc, .err = ch.err}; }
+    Chan ex = exec(capturing(ch), run_command_b(hash, idle, ephemeral, unconfined, busy, host_keys, lifetime));
+    Chan sent = send_data(ex, boot_hello(bc, h, hk));
     Chan got = await_bytes(sent, boot_reply_len());
-    if (!chan_ok(got) || kept_len(got) < boot_reply_len()) { return Started {.c = got.c, .b = boot_finish(bc, []), .bc = bc, .err = "pylond did not answer the bootstrap"}; }
-    Boot b = boot_finish(bc, kept_ints(got, 0, boot_reply_len()));
+    Int n = kept_len(got);
+    List(Int) reply = kept_ints(got, 0, if (n < boot_reply_len()) { n } else { boot_reply_len() });
+    Str refused = boot_refusal(reply);
+    if (str_len(refused) > 0) { return Started {.c = got.c, .b = boot_finish(bc, h, hk, []), .bc = bc, .err = "pylond refused the bootstrap: " + refused}; }
+    if (!chan_ok(got) || n < boot_reply_len()) { return Started {.c = got.c, .b = boot_finish(bc, h, hk, []), .bc = bc, .err = "pylond did not answer the bootstrap"}; }
+    Boot b = boot_finish(bc, h, hk, reply);
     return Started {.c = got.c, .b = b, .bc = bc, .err = if (b.ok) { "" } else { "pylond sent a malformed bootstrap reply" }};
 }
 
 // The handshake over UDP to addr:port, a few tries one second apart.
 // pylond under load answers with a cookie; the init is then sent again at
-// once with mac2 (SPEC 9.4).
-@requires(network, declassify, clock)
-pub SessionKeys connect_udp(Int udp, List(Int) addr, Int port, Boot b, Static c, Int tries) { return connect_c(udp, addr, port, b, c, tries, []); }
+// once with mac2 (SPEC 9.4). Each init's stamp carries the next counter;
+// ctr: the one the next init (a rekey's) takes.
+pub type Connected = { SessionKeys k; Int ctr; };
 
 @requires(network, declassify, clock)
-SessionKeys connect_c(Int udp, List(Int) addr, Int port, Boot b, Static c, Int tries, List(Int) cookie) {
-    if (tries <= 0) { List(Secret(UInt(8))) e = []; return SessionKeys {.ok = false, .tx = e, .rx = e, .my_idx = 0, .their_idx = 0}; }
-    Pending p = hs_init_c(b, c, clock.now_ns(), cookie);
+pub Connected connect_udp(Int udp, List(Int) addr, Int port, Boot b, Static c, Int tries) { return connect_c(udp, addr, port, b, c, tries, [], 1); }
+
+@requires(network, declassify, clock)
+Connected connect_c(Int udp, List(Int) addr, Int port, Boot b, Static c, Int tries, List(Int) cookie, Int ctr) {
+    if (tries <= 0) { return Connected {.k = keys_bad(), .ctr = ctr}; }
+    Pending p = hs_init_c(b, c, ctr, clock.now_ns(), cookie);
     _ = resid_udp_send_to(udp, addr, port, p.pkt);
     List(Int) ready = resid_tcp_poll([udp], [1], 1000);
     List(Int) d = resid_udp_recv_from(udp, 2048);
     List(Int) got = if (dg_len(d) == cookie_len()) { cookie_open(cookie_key(b.s_pub, b.psk), p, dg_body(d)) } else { [] };
     _ = if (got.len() > 0) { eprintln("pylon: pylond is under load and sent a cookie; retrying with mac2") } else { true };
-    if (got.len() > 0) { return connect_c(udp, addr, port, b, c, tries - 1, got); }
-    List(Secret(UInt(8))) e = [];
-    SessionKeys k = if (dg_len(d) == resp_len()) { hs_finish(b, c, p, dg_body(d)) } else { SessionKeys {.ok = false, .tx = e, .rx = e, .my_idx = 0, .their_idx = 0} };
-    if (k.ok) { return k; }
-    return connect_c(udp, addr, port, b, c, tries - 1, cookie);
+    if (got.len() > 0) { return connect_c(udp, addr, port, b, c, tries - 1, got, ctr + 1); }
+    SessionKeys k = if (dg_len(d) == resp_len()) { hs_finish(b, c, p, dg_body(d)) } else { keys_bad() };
+    if (k.ok) { return Connected {.k = k, .ctr = ctr + 1}; }
+    return connect_c(udp, addr, port, b, c, tries - 1, cookie, ctr + 1);
 }
 
 // The forwarding loop over the link. `rebind_after` > 0 (a test hook,
@@ -261,7 +293,7 @@ Int held_max() { return 65536; }
 
 @requires(network, declassify, terminal, clock(readonly))
 pub Int pylon_shell(Sh h, List(Fwd) fs) {
-    if (str_len(h.l.err) > 0) { return 255; }
+    if (str_len(h.l.err) > 0) { _ = say_gone(h.l.err + ".", h.session, h.app.on); return 255; }
     Int now = clock.monotonic_ns();
     // The peer's bytes to the screen, then its end.
     List(Int) show = inbox(h.l, h.sid);
@@ -437,53 +469,80 @@ Str pad(Str s, Int n) { return if (str_len(s) >= n) { s + " " } else { pad(s + "
 
 // A new handshake every `every` ns (2 minutes; pylond refuses keys older
 // than 3): a fresh ephemeral X25519 and ML-KEM key, so each period's keys
-// are forward-secret on their own. pylond switches to the new keys when
-// it answers; streams carry on (what is lost in between is resent).
-pub type Rk = { Boot b; Static c; Bool waiting; Pending p; Int sent; Int every; List(Int) cookie; };
+// are forward-secret on their own. pylond keeps the keys of the inits it
+// answers until this client sends under one of them (core/link.resid,
+// link_offer), and the client keeps its last three inits, so an answer to
+// any of them completes the rekey however slow the path (REVIEW PR-3).
+// ps, sents: those inits and when each went; ctr: the stamp counter the
+// next one takes; srtt: the smoothed round trip of handshakes; tries: inits
+// sent since the last answer (the wait between them doubles from the
+// third).
+pub type Rk = { Boot b; Static c; Bool waiting; List(Pending) ps; List(Int) sents; Int sent; Int every; List(Int) cookie; Int ctr; Int srtt; Int tries; };
 pub type Rekeyed = { Link l; Rk rk; };
 
-@requires(declassify)
-pub Rk rk_new(Boot b, Static c, Int every) { return Rk {.b = b, .c = c, .waiting = false, .p = Pending {.pkt = [], .ck = [], .h = [], .e = c, .kem = mlkem768_keygen(), .idx = 0}, .sent = 0, .every = every, .cookie = []}; }
+pub Rk rk_new(Boot b, Static c, Int every, Int ctr) { return Rk {.b = b, .c = c, .waiting = false, .ps = [], .sents = [], .sent = 0, .every = every, .cookie = [], .ctr = ctr, .srtt = 0, .tries = 0}; }
 
 @requires(network, declassify, clock(readonly))
 pub Rekeyed rekey_step(Link l, Rk r, List(List(Int)) others, Int now) { return rekey_step_f(l, r, others, now, false, 1000000000); }
 
 // The same, with `force`: a new handshake now, whatever the keys' age
 // (the link went quiet, or this device slept); an initiation unanswered
-// is sent again after `retry` ns.
+// is sent again after `retry` ns, or twice the round trip when that is
+// longer.
 @requires(network, declassify, clock(readonly))
 pub Rekeyed rekey_step_f(Link l, Rk r, List(List(Int)) others, Int now, Bool force, Int retry) {
-    // An answer to our initiation.
-    List(Int) resp = if (r.waiting) { response(others, 0) } else { [] };
-    SessionKeys k = if (resp.len() > 0) { hs_finish(r.b, r.c, r.p, resp) } else { SessionKeys {.ok = false, .tx = [], .rx = [], .my_idx = 0, .their_idx = 0} };
+    // An answer to one of our initiations.
+    List(Int) at = if (r.waiting) { answer_to(others, r.ps, 0) } else { [] };
+    SessionKeys k = if (at.len() == 2) { hs_finish(r.b, r.c, r.ps[at[1]], dg_body(others[at[0]])) } else { keys_bad() };
     _ = if (k.ok && r.every < 120000000000) { eprintln("pylon: new session keys (test hook)\r") } else { true };
-    if (k.ok) { return Rekeyed {.l = link_rekeyed(l, l.addr, l.port, k, now), .rk = Rk {.b = r.b, .c = r.c, .waiting = false, .p = r.p, .sent = r.sent, .every = r.every, .cookie = r.cookie}}; }
-    // A cookie (pylond is under load): the init again at once, with mac2.
+    if (k.ok) {
+        Int sample = now - r.sents[at[1]];
+        Int srtt = if (r.srtt == 0) { sample } else { (7 * r.srtt + sample) / 8 };
+        return Rekeyed {.l = link_switch(l, k, now), .rk = Rk {.b = r.b, .c = r.c, .waiting = false, .ps = [], .sents = [], .sent = r.sent, .every = r.every, .cookie = r.cookie, .ctr = r.ctr, .srtt = srtt, .tries = 0}};
+    }
+    // A cookie (pylond is under load): an init again at once, with mac2.
     List(Int) ck = if (r.waiting) { cookie_in(others, r, 0) } else { [] };
     _ = if (ck.len() > 0 && r.every < 120000000000) { eprintln("pylon: a cookie for the new keys (test hook)\r") } else { true };
-    // Time for new keys, or an initiation unanswered for a second.
-    Bool due = force || (!r.waiting && now - l.keyed >= r.every) || (r.waiting && now - r.sent > retry) || ck.len() > 0;
+    // Time for new keys, or the initiations unanswered for long enough.
+    Int base = if (2 * r.srtt > retry) { 2 * r.srtt } else { retry };
+    Int wait = if (r.tries >= 3) { 2 * base } else { base };
+    Bool due = force || (!r.waiting && now - l.keyed >= r.every) || (r.waiting && now - r.sent > wait) || ck.len() > 0;
     if (!due) { return Rekeyed {.l = l, .rk = r}; }
     List(Int) cookie = if (ck.len() > 0) { ck } else { r.cookie };
-    Pending p = hs_init_c(r.b, r.c, clock.now_ns(), cookie);
+    Pending p = hs_init_c(r.b, r.c, r.ctr, clock.now_ns(), cookie);
     _ = resid_udp_send_to(l.udp, l.addr, l.port, p.pkt);
-    return Rekeyed {.l = l, .rk = Rk {.b = r.b, .c = r.c, .waiting = true, .p = p, .sent = now, .every = r.every, .cookie = cookie}};
+    List(Pending) ps0 = if (r.waiting) { r.ps } else { [] };
+    List(Int) ss0 = if (r.waiting) { r.sents } else { [] };
+    List(Pending) ps = ps0.concat([p]);
+    List(Int) ss = ss0.concat([now]);
+    Int keep = if (ps.len() > 3) { ps.len() - 3 } else { 0 };
+    return Rekeyed {.l = l, .rk = Rk {.b = r.b, .c = r.c, .waiting = true, .ps = ps[keep..ps.len()], .sents = ss[keep..ss.len()], .sent = now, .every = r.every, .cookie = cookie,
+        .ctr = r.ctr + 1, .srtt = r.srtt, .tries = if (r.waiting) { r.tries + 1 } else { 1 }}};
+}
+
+// The first response (as [datagram, pending]) that answers one of ps.
+List(Int) answer_to(List(List(Int)) xs, List(Pending) ps, Int i) {
+    if (i >= xs.len()) { return []; }
+    List(Int) d = xs[i];
+    Int j = if (dg_len(d) == resp_len() && dg_body(d)[0] == 2) { pending_of(ps, rd32(dg_body(d), 8), 0) } else { -1 };
+    if (j >= 0) { return [i, j]; }
+    return answer_to(xs, ps, i + 1);
+}
+
+Int pending_of(List(Pending) ps, Int idx, Int i) {
+    if (i >= ps.len()) { return -1; }
+    if (ps[i].idx == idx) { return i; }
+    return pending_of(ps, idx, i + 1);
 }
 
 @requires(declassify)
 List(Int) cookie_in(List(List(Int)) xs, Rk r, Int i) {
     if (i >= xs.len()) { return []; }
     List(Int) d = xs[i];
-    List(Int) c = if (dg_len(d) == cookie_len() && dg_body(d)[0] == 3) { cookie_open(cookie_key(r.b.s_pub, r.b.psk), r.p, dg_body(d)) } else { [] };
+    Int j = if (dg_len(d) == cookie_len() && dg_body(d)[0] == 3) { pending_of(r.ps, rd32(dg_body(d), 4), 0) } else { -1 };
+    List(Int) c = if (j >= 0) { cookie_open(cookie_key(r.b.s_pub, r.b.psk), r.ps[j], dg_body(d)) } else { [] };
     if (c.len() > 0) { return c; }
     return cookie_in(xs, r, i + 1);
-}
-
-List(Int) response(List(List(Int)) xs, Int i) {
-    if (i >= xs.len()) { return []; }
-    List(Int) d = xs[i];
-    if (dg_len(d) == resp_len() && dg_body(d)[0] == 2) { return dg_body(d); }
-    return response(xs, i + 1);
 }
 
 // ============================================================================
@@ -508,14 +567,25 @@ List(Int) response(List(List(Int)) xs, Int i) {
 // heard: the wall clock when pylond was last heard; lost: quiet and
 // reconnecting; said: the note last given; gone: the silence after which
 // the link is gone (15 minutes; PYLON_TEST_GONE_SECS in tests).
-pub type Watch = { Int mono; Int wall; Int rx; Int heard; Bool lost; Str said; Int gone; };
+// born, life: a connection lasts 12 hours from its bootstrap (SPEC 10.4,
+// REVIEW PR-1); pylond then ends it (BYE), and should that be lost, the
+// client stops on its own a minute later by the wall clock.
+pub type Watch = { Int mono; Int wall; Int rx; Int heard; Bool lost; Str said; Int gone; Int born; Int life; };
+
+// A connection's lifetime in seconds: 12 hours, or less under the test
+// hook PYLON_TEST_LIFETIME_SECS.
+@requires(environment)
+pub Int lifetime_secs() {
+    Str t = environment.get("PYLON_TEST_LIFETIME_SECS");
+    return if (str_is_int(t) && str_parse_int(t) > 0 && str_parse_int(t) < 43200) { str_parse_int(t) } else { 43200 };
+}
 
 @requires(environment, clock(readonly))
 pub Watch watch_new(Link l) {
     Str t = environment.get("PYLON_TEST_GONE_SECS");
     Int gone = if (str_is_int(t) && str_parse_int(t) > 0) { str_parse_int(t) * 1000000000 } else { 900000000000 };
     Int wall = clock.now_ns();
-    return Watch {.mono = clock.monotonic_ns(), .wall = wall, .rx = l.last_rx, .heard = wall, .lost = false, .said = "", .gone = gone};
+    return Watch {.mono = clock.monotonic_ns(), .wall = wall, .rx = l.last_rx, .heard = wall, .lost = false, .said = "", .gone = gone, .born = wall, .life = (lifetime_secs() + 60) * 1000000000};
 }
 
 // A pass over the link: rekeyed when due (now, when it went quiet or this
@@ -535,12 +605,14 @@ pub Kept keep_link(Link l, Rk rk, Watch w, List(List(Int)) others, Int mono) {
     Bool lost = !heard && (w.lost || suspect);
     Bool force = slept || (lost && !w.lost);
     Rekeyed rr = rekey_step_f(l, rk, others, mono, force, if (quiet > 30000000000) { 5000000000 } else { 1000000000 });
-    Bool gone = lost && quiet > w.gone;
-    Str note = if (gone) { "Nothing heard from the host for " + span(quiet) + ", so pylond has let this connection go." }
+    Bool old = wall - w.born > w.life;
+    Bool gone = (lost && quiet > w.gone) || old;
+    Str note = if (old) { "This connection is " + span(wall - w.born) + " old, and pylond ends a connection after " + span(w.life - 60000000000) + " without a fresh login." }
+        else { if (gone) { "Nothing heard from the host for " + span(quiet) + ", so pylond has let this connection go." }
         else { if (lost) { "No answer from the host for " + span(quiet) + "; reconnecting." }
-        else { if (w.lost) { "Reconnected after " + span(wall - w.heard) + " without an answer." } else { "" } } };
+        else { if (w.lost) { "Reconnected after " + span(wall - w.heard) + " without an answer." } else { "" } } } };
     Int ev = if (gone) { 3 } else { if (lost && !w.lost) { 1 } else { if (!lost && w.lost) { 2 } else { if (lost && note != w.said) { 4 } else { 0 } } } };
-    Watch w2 = Watch {.mono = mono, .wall = wall, .rx = l.last_rx, .heard = heard_at, .lost = lost, .said = if (lost) { note } else { "" }, .gone = w.gone};
+    Watch w2 = Watch {.mono = mono, .wall = wall, .rx = l.last_rx, .heard = heard_at, .lost = lost, .said = if (lost) { note } else { "" }, .gone = w.gone, .born = w.born, .life = w.life};
     return Kept {.l = rr.l, .rk = rr.rk, .w = w2, .ev = ev, .note = note};
 }
 

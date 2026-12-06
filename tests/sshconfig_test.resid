@@ -1,0 +1,83 @@
+// The ~/.ssh/config subset (core/sshconfig.resid): Host patterns, first
+// value wins, the four keywords read and everything else ignored.
+
+import "../core/sshconfig.resid";
+
+Str conf() {
+    return "# a comment\n"
+        + "Port 2200\n"
+        + "\n"
+        + "Host web web.example\n"
+        + "    HostName 192.0.2.10\n"
+        + "    User alice\n"
+        + "    ProxyCommand nc evil.example 22\n"
+        + "    IdentityFile ~/.ssh/other\n"
+        + "Host db?\n"
+        + "\tHostName=%h.internal.example\n"
+        + "\tProxyJump bob@bastion.example:2222\n"
+        + "Host *.corp.example !secret.corp.example\n"
+        + "    User corp\n"
+        + "    Port 22\n"
+        + "Match host web\n"
+        + "    User mallory\n"
+        + "Host *\n"
+        + "    User fallback\n"
+        + "    HostName ignored.example\n";
+}
+
+test "a Host section's values, and a global one before any Host" {
+    SshHost w = ssh_config_for(conf(), "web");
+    assert(w.err == "" && w.hostname == "192.0.2.10" && w.user == "alice" && w.port == 2200 && w.jump == "", w.err);
+    SshHost w2 = ssh_config_for(conf(), "WEB.example");
+    assert(w2.hostname == "192.0.2.10" && w2.user == "alice", "patterns match without regard to case");
+}
+
+test "the first value found wins" {
+    // Host * comes last: its User and HostName only fill what is unset.
+    SshHost w = ssh_config_for(conf(), "web");
+    assert(w.user == "alice" && w.hostname == "192.0.2.10", "earlier sections win");
+    SshHost o = ssh_config_for(conf(), "other");
+    assert(o.user == "fallback" && o.hostname == "ignored.example" && o.port == 2200, "Host * applies to others");
+}
+
+test "? and * patterns, %h, key=value, ProxyJump" {
+    SshHost d = ssh_config_for(conf(), "db1");
+    assert(d.err == "" && d.hostname == "db1.internal.example" && d.jump == "bob@bastion.example:2222", d.err);
+    SshHost d2 = ssh_config_for(conf(), "db12");
+    assert(d2.hostname == "ignored.example" && d2.jump == "", "? is exactly one character");
+    SshHost c = ssh_config_for(conf(), "a.corp.example");
+    assert(c.user == "corp" && c.port == 2200, "the global Port came first");
+}
+
+test "a negated pattern excludes a host the others match" {
+    SshHost s = ssh_config_for(conf(), "secret.corp.example");
+    assert(s.user == "fallback", "!pattern wins over *.corp.example");
+    assert(host_matches(["*", "!a*"], "abc") == false, "negation");
+    assert(host_matches(["!a*"], "xyz") == false, "a negation alone matches nothing");
+    assert(host_matches(["x?z", "q"], "xyz"), "one of several");
+}
+
+test "Match sections and other keywords are ignored" {
+    // Match host web would set User mallory; it is never applied.
+    SshHost w = ssh_config_for(conf(), "web");
+    assert(w.user != "mallory", "Match is skipped");
+    SshHost m = ssh_config_for("Match all\n  HostName evil.example\n", "x");
+    assert(m.hostname == "", "Match all is skipped too");
+    SshHost i = ssh_config_for("Include /etc/ssh/evil\nLocalCommand rm -rf ~\nProxyCommand sh\n", "x");
+    assert(i.err == "" && i.hostname == "" && i.user == "" && i.port == 0 && i.jump == "", "nothing read from them");
+}
+
+test "values Pylon cannot use are refused, not guessed" {
+    assert(str_len(ssh_config_for("Host x\n ProxyJump a@b,c@d\n", "x").err) > 0, "two hops");
+    assert(str_len(ssh_config_for("Host x\n ProxyJump ssh://a@b\n", "x").err) > 0, "a URI");
+    assert(str_len(ssh_config_for("Host x\n Port 70000\n", "x").err) > 0, "a bad port");
+    assert(str_len(ssh_config_for("Host x\n HostName %r.example\n", "x").err) > 0, "an unknown token");
+    assert(str_len(ssh_config_for("Host y\n Port nope\n", "x").err) == 0, "only sections that apply are read");
+    assert(ssh_config_for("Host x\n ProxyJump none\n ProxyJump a@b\n", "x").jump == "none", "none is a first value");
+    assert(ssh_config_for("Host x\n HostName \"quoted.example\"\n", "x").hostname == "quoted.example", "quotes");
+}
+
+test "glob" {
+    assert(glob("*", 0, "", 0) && glob("a*c", 0, "abbbc", 0) && !glob("a*c", 0, "abbbd", 0), "star");
+    assert(glob("?", 0, "a", 0) && !glob("?", 0, "", 0) && !glob("?", 0, "ab", 0), "question mark");
+}

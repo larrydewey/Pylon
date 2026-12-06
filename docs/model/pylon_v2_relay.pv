@@ -1,0 +1,92 @@
+(* The Pylon protocol, version 2: the bootstrap's binding to the SSH
+   session (SPEC 9.7), against a host that relays it.
+
+       proverif docs/model/pylon_v2_relay.pv
+
+   The honest client logs in to T (host key hkT) and to M (hkM), which the
+   attacker runs. The attacker can also start T's pylond and feed it any
+   bootstrap (it runs code as the principal on T): the hello the client
+   sent M, rewritten as it likes. pylond serves a hello only when its host
+   key is T's, and derives the psk over H and the host key; the client
+   derives it over the H and the host key of the session it sent the hello
+   on. The handshake that follows is pylon_v2.pv's: given the psk, it gives
+   both ends the same keys for the same statics and host key.
+
+   Same primitives as pylon_v2.pv. *)
+
+set ignoreTypes = false.
+
+free c: channel.
+
+type G.
+type exponent.
+type nonce.
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+type kemsk.
+type kempk.
+type kemct.
+fun kempub(kemsk): kempk.
+fun kemenc_ct(kempk, nonce): kemct.
+fun kemenc_ss(kempk, nonce): bitstring.
+fun kemdec(kemsk, kemct): bitstring
+reduc forall sk: kemsk, r: nonce; kemdec(sk, kemenc_ct(kempub(sk), r)) = kemenc_ss(kempub(sk), r).
+
+(* HKDF(salt label, K_kem, h | SHA-256(hk) | c_pub | s_pub | SHA-256(ek) | ct | sid) *)
+fun psk_of(bitstring, bitstring, bitstring, G, G, kempk, kemct, nonce): bitstring.
+
+const empty: bitstring.
+free hkT: bitstring.
+free hkM: bitstring.
+free cs: exponent [private].
+free ss: exponent [private].
+
+event ClientPsk(G, G, bitstring, bitstring, bitstring).    (* c_pub, s_pub, h, host key verified, psk *)
+event ServerPsk(G, G, bitstring, bitstring).               (* c_pub, s_pub, its host key, psk *)
+
+free probe: bitstring [private].
+fun seal(bitstring, bitstring): bitstring.
+reduc forall k: bitstring, m: bitstring; unseal(k, seal(k, m)) = m.
+
+(* Q1 no misbinding: a client that verified M's key never holds a psk
+   T's pylond holds (so a bootstrap made with M and relayed to T gives the
+   client no handshake with T). The attacker can always start T's pylond
+   with a bootstrap of its own naming the client's public static, but the
+   handshake also needs the static's private key (pylon_v2.pv). *)
+query h: bitstring, k: bitstring, s: G;
+    event(ClientPsk(exp(g, cs), s, h, hkM, k)) && event(ServerPsk(exp(g, cs), s, hkT, k)) ==> false.
+(* Q2 the psk of a client logged in to T is secret, even with the relay *)
+query attacker(probe).
+
+(* ---------------------------------------------------------- processes *)
+let client(ssh: channel, h: bitstring, hk: bitstring) =
+    new bdk: kemsk;
+    out(ssh, (exp(g, cs), kempub(bdk), h, hk));
+    in(ssh, (spub: G, bct: kemct, sid: nonce));
+    let psk = psk_of(kemdec(bdk, bct), (*H*)h, (*HK*)hk, exp(g, cs), spub, kempub(bdk), bct, sid) in
+    event ClientPsk(exp(g, cs), spub, h, hk, psk);
+    (* the psk keys the handshake: a client logged in to T seals probe under it *)
+    if hk = hkT then out(c, seal(psk, probe)) else 0.
+
+let server(ssh: channel, myhk: bitstring) =
+    in(ssh, (cpub: G, bek: kempk, h: bitstring, hk: bitstring));
+    (*BIND*) if hk = myhk then
+    new br: nonce; new sid: nonce;
+    let bct = kemenc_ct(bek, br) in
+    let psk = psk_of(kemenc_ss(bek, br), (*H*)h, (*HK*)hk, cpub, exp(g, ss), bek, bct, sid) in
+    event ServerPsk(cpub, exp(g, ss), myhk, psk);
+    out(ssh, (exp(g, ss), bct, sid)).
+
+process
+    new ssh: channel;
+    out(c, (exp(g, cs), exp(g, ss)));
+    (
+      (! new h: bitstring; out(c, h); client(ssh, h, hkT))
+    | (! server(ssh, hkT))
+    (* the client logged in to M: the attacker owns that SSH channel *)
+    | (new mssh: channel; out(c, mssh); ! new hm: bitstring; out(c, hm); client(mssh, hm, hkM))
+    (* T's pylond started by the attacker, fed any bootstrap *)
+    | (new assh: channel; out(c, assh); ! server(assh, hkT))
+    )

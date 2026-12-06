@@ -36,10 +36,14 @@ Fwd no_fwd() { return Fwd {.kind = 0, .lport = 0, .host = "", .hport = 0, .lfd =
 // A forwarded connection's channel. id: our number. remote: the
 // server's. fd: the local socket. state: 0 opening, 1 open, 2 we sent
 // CLOSE. window / rwin / rmax: as in Chan.
-// socks: a SOCKS5 client waits for the reply to its CONNECT.
-pub type FC = { Int id; Int remote; Int fd; Int window; Int rwin; Int rmax; Int state; Bool socks; };
+// socks: a SOCKS5 client waits for the reply to its CONNECT. inbound:
+// the server opened it (-R), counted against max_inbound().
+pub type FC = { Int id; Int remote; Int fd; Int window; Int rwin; Int rmax; Int state; Bool socks; Bool inbound; };
 
-pub type Mux = { Conn c; List(Fwd) fwds; List(FC) chans; Int next_id; Str err; Int opened; };
+// slow: for each forward (by index), until when (monotonic ns) the
+// server's connections to it are refused without dialling, after a
+// connect to its destination failed slowly (on_open).
+pub type Mux = { Conn c; List(Fwd) fwds; List(FC) chans; Int next_id; Str err; Int opened; List(Int) slow; };
 
 Int fwd_window() { return 2097152; }
 Int fwd_max_packet() { return 32768; }
@@ -80,12 +84,10 @@ List(Str) unmask(List(Str) p, Int i, Str inner, List(Str) acc) {
     return unmask(p, i + 1, inner, acc.concat([if (p[i] == "\x01") { inner } else { p[i] }]));
 }
 
-Int msg_request_success() { return 81; }
-
 // Open the local listeners and ask the server for the remote ones; a Mux
 // with err set when any of them cannot be had.
 @requires(network, declassify, clock(readonly))
-pub Mux mux_new(Conn c, List(Fwd) fs) { return listen_all(Mux {.c = c, .fwds = [], .chans = [], .next_id = 1, .err = "", .opened = 0}, fs, 0); }
+pub Mux mux_new(Conn c, List(Fwd) fs) { return listen_all(Mux {.c = c, .fwds = [], .chans = [], .next_id = 1, .err = "", .opened = 0, .slow = []}, fs, 0); }
 
 @requires(network, declassify, clock(readonly))
 Mux listen_all(Mux m, List(Fwd) fs, Int i) {
@@ -94,7 +96,7 @@ Mux listen_all(Mux m, List(Fwd) fs, Int i) {
     Int l = resid_tcp_listen(fs[i].lport);
     if (l < 0) { return with_err(m, "cannot listen on 127.0.0.1:" + f"{fs[i].lport}"); }
     Fwd f = Fwd {.kind = fs[i].kind, .lport = fs[i].lport, .host = fs[i].host, .hport = fs[i].hport, .lfd = l};
-    return listen_all(Mux {.c = m.c, .fwds = m.fwds.concat([f]), .chans = m.chans, .next_id = m.next_id, .err = m.err, .opened = m.opened}, fs, i + 1);
+    return listen_all(Mux {.c = m.c, .fwds = m.fwds.concat([f]), .chans = m.chans, .next_id = m.next_id, .err = m.err, .opened = m.opened, .slow = m.slow}, fs, i + 1);
 }
 
 // tcpip-forward on the server's loopback (RFC 4254 7.1).
@@ -104,17 +106,17 @@ Mux remote_listen(Mux m, Fwd f) {
     Pkt k = next_msg(send_packet(m.c, p));
     if (!conn_ok(k.c)) { return with_err(m, k.c.err); }
     if (k.p[0] != msg_request_success()) { return with_err(m, "the server refused to listen on its port " + f"{f.lport}" + " (it may be in use, or forwarding is disabled)"); }
-    return Mux {.c = k.c, .fwds = m.fwds.concat([f]), .chans = m.chans, .next_id = m.next_id, .err = m.err, .opened = m.opened};
+    return Mux {.c = k.c, .fwds = m.fwds.concat([f]), .chans = m.chans, .next_id = m.next_id, .err = m.err, .opened = m.opened, .slow = m.slow};
 }
 
-Mux with_err(Mux m, Str e) { return Mux {.c = conn_err(m.c, e), .fwds = m.fwds, .chans = m.chans, .next_id = m.next_id, .err = e, .opened = m.opened}; }
+Mux with_err(Mux m, Str e) { return Mux {.c = conn_err(m.c, e), .fwds = m.fwds, .chans = m.chans, .next_id = m.next_id, .err = e, .opened = m.opened, .slow = m.slow}; }
 Mux with_c(Mux m, Conn c) {
     if (!conn_ok(c)) { return with_err(m, c.err); }
-    return Mux {.c = c, .fwds = m.fwds, .chans = m.chans, .next_id = m.next_id, .err = m.err, .opened = m.opened};
+    return Mux {.c = c, .fwds = m.fwds, .chans = m.chans, .next_id = m.next_id, .err = m.err, .opened = m.opened, .slow = m.slow};
 }
 Mux with_chans(Mux m, Conn c, List(FC) cs) {
     if (!conn_ok(c)) { return with_err(m, c.err); }
-    return Mux {.c = c, .fwds = m.fwds, .chans = cs, .next_id = m.next_id, .err = m.err, .opened = m.opened};
+    return Mux {.c = c, .fwds = m.fwds, .chans = cs, .next_id = m.next_id, .err = m.err, .opened = m.opened, .slow = m.slow};
 }
 
 Int find(List(FC) cs, Int id, Int i) {
@@ -126,8 +128,8 @@ Int find(List(FC) cs, Int id, Int i) {
 List(FC) put(List(FC) cs, Int i, FC v) { return cs[0..i].concat([v]).concat(cs[i + 1..cs.len()]); }
 List(FC) drop(List(FC) cs, Int i) { return cs[0..i].concat(cs[i + 1..cs.len()]); }
 
-FC fc_flow(FC f, Int window, Int rwin) { return FC {.id = f.id, .remote = f.remote, .fd = f.fd, .window = window, .rwin = rwin, .rmax = f.rmax, .state = f.state, .socks = f.socks}; }
-FC fc_state(FC f, Int st) { return FC {.id = f.id, .remote = f.remote, .fd = f.fd, .window = f.window, .rwin = f.rwin, .rmax = f.rmax, .state = st, .socks = f.socks}; }
+FC fc_flow(FC f, Int window, Int rwin) { return FC {.id = f.id, .remote = f.remote, .fd = f.fd, .window = window, .rwin = rwin, .rmax = f.rmax, .state = f.state, .socks = f.socks, .inbound = f.inbound}; }
+FC fc_state(FC f, Int st) { return FC {.id = f.id, .remote = f.remote, .fd = f.fd, .window = f.window, .rwin = f.rwin, .rmax = f.rmax, .state = st, .socks = f.socks, .inbound = f.inbound}; }
 
 // ============================================================================
 // The loop
@@ -145,7 +147,10 @@ pub Mux serve(Mux m, Int limit) {
     Mux a = if (buffered || (ready.len() > 0 && (ready[0] & 1) != 0)) { on_packet(m) } else { m };
     Mux b = accept_all(a, ready, 1, 0);
     Mux d = read_all(b, ready, 1 + m.fwds.len(), cfds(m.chans, 0, []), 0);
-    return serve(d, limit);
+    // A keepalive when the server has been quiet (transport.resid): a
+    // dead link ends the loop instead of holding the forwards open.
+    Mux e = if (str_len(d.err) > 0) { d } else { with_c(d, keep_alive(d.c)) };
+    return serve(e, limit);
 }
 
 List(Int) ones(Int n, List(Int) acc) { if (n <= 0) { return acc; } return ones(n - 1, acc.concat([1])); }
@@ -252,7 +257,7 @@ Mux socks_accept(Mux m, Int fd) {
     // Mark the new channel: its client waits for the SOCKS reply.
     Int k = n.chans.len() - 1;
     FC f = n.chans[k];
-    FC w = FC {.id = f.id, .remote = f.remote, .fd = f.fd, .window = f.window, .rwin = f.rwin, .rmax = f.rmax, .state = f.state, .socks = true};
+    FC w = FC {.id = f.id, .remote = f.remote, .fd = f.fd, .window = f.window, .rwin = f.rwin, .rmax = f.rmax, .state = f.state, .socks = true, .inbound = false};
     return with_chans(n, n.c, put(n.chans, k, w));
 }
 
@@ -265,9 +270,9 @@ pub Mux open_direct(Mux m, Fwd f, Int fd) {
     List(Int) p = [msg_channel_open()].concat(sstr("direct-tcpip")).concat(u32_be(id)).concat(u32_be(fwd_window())).concat(u32_be(fwd_max_packet()))
         .concat(sstr(f.host)).concat(u32_be(f.hport)).concat(sstr("127.0.0.1")).concat(u32_be(0));
     Conn c2 = send_packet(m.c, p);
-    FC fc = FC {.id = id, .remote = -1, .fd = fd, .window = fwd_window(), .rwin = 0, .rmax = 0, .state = 0, .socks = false};
+    FC fc = FC {.id = id, .remote = -1, .fd = fd, .window = fwd_window(), .rwin = 0, .rmax = 0, .state = 0, .socks = false, .inbound = false};
     Mux n = with_chans(m, c2, m.chans.concat([fc]));
-    return Mux {.c = n.c, .fwds = n.fwds, .chans = n.chans, .next_id = id + 1, .err = n.err, .opened = m.opened + 1};
+    return Mux {.c = n.c, .fwds = n.fwds, .chans = n.chans, .next_id = id + 1, .err = n.err, .opened = m.opened + 1, .slow = m.slow};
 }
 
 // Local data, forwarded within each channel's window and packet size;
@@ -321,7 +326,7 @@ Mux on_packet(Mux m) {
         GotInt maxp = rd_u32(win.r);
         if (!rd_ok(maxp.r) || f.state != 0 || maxp.v < 1) { return with_err(m, "malformed channel open confirmation"); }
         Int rmax = if (maxp.v > fwd_max_packet()) { fwd_max_packet() } else { maxp.v };
-        FC o = FC {.id = f.id, .remote = theirs.v, .fd = f.fd, .window = f.window, .rwin = win.v, .rmax = rmax, .state = 1, .socks = false};
+        FC o = FC {.id = f.id, .remote = theirs.v, .fd = f.fd, .window = f.window, .rwin = win.v, .rmax = rmax, .state = 1, .socks = false, .inbound = f.inbound};
         _ = if (f.socks) { resid_tcp_send_bin(f.fd, socks_reply(0)) } else { true };
         return with_chans(m, k.c, put(m.chans, i, o));
     }
@@ -394,13 +399,51 @@ Mux on_open(Mux m, Pkt k) {
     if (!rd_ok(maxp.r)) { return with_err(m, "the server sent a malformed channel open"); }
     Int fi = if (kind.v == "forwarded-tcpip" && rd_ok(cport.r)) { remote_fwd(m.fwds, cport.v, 0) } else { -1 };
     if (fi < 0) { return with_c(m, send_packet(k.c, open_failure(sender.v, 1, "not requested"))); }
+    // A server that opens connection after connection would otherwise
+    // have Pylon hold a local socket and a channel for each: past
+    // max_inbound() at once, the rest are refused (reason 4, resource
+    // shortage) until some close.
+    if (inbound_count(m.chans, 0, 0) >= max_inbound()) { return with_c(m, send_packet(k.c, open_failure(sender.v, 4, "too many forwarded connections"))); }
+    Int t0 = clock.monotonic_ns();
+    // While a destination is known to be slow to fail, its connections are
+    // refused at once rather than each holding the loop (see slow_ns).
+    if (t0 < slow_until(m.slow, fi)) { return with_c(m, send_packet(k.c, open_failure(sender.v, 2, "connect failed"))); }
     Fwd f = m.fwds[fi];
     Int fd = resid_tcp_connect(f.host, f.hport);
-    if (fd < 0) { return with_c(m, send_packet(k.c, open_failure(sender.v, 2, "connect failed"))); }
+    Int t1 = clock.monotonic_ns();
+    List(Int) slow = if (fd < 0 && t1 - t0 >= slow_ns()) { slow_set(m.slow, fi, t1 + slow_hold_ns()) } else { m.slow };
+    if (fd < 0) { return with_slow(with_c(m, send_packet(k.c, open_failure(sender.v, 2, "connect failed"))), slow); }
     Int id = m.next_id;
     Int rmax = if (maxp.v > fwd_max_packet() || maxp.v < 1) { fwd_max_packet() } else { maxp.v };
-    FC fc = FC {.id = id, .remote = sender.v, .fd = fd, .window = fwd_window(), .rwin = win.v, .rmax = rmax, .state = 1, .socks = false};
+    FC fc = FC {.id = id, .remote = sender.v, .fd = fd, .window = fwd_window(), .rwin = win.v, .rmax = rmax, .state = 1, .socks = false, .inbound = true};
     List(Int) conf = [msg_channel_open_confirmation()].concat(u32_be(sender.v)).concat(u32_be(id)).concat(u32_be(fwd_window())).concat(u32_be(fwd_max_packet()));
     Mux n = with_chans(m, send_packet(k.c, conf), m.chans.concat([fc]));
-    return Mux {.c = n.c, .fwds = n.fwds, .chans = n.chans, .next_id = id + 1, .err = n.err, .opened = m.opened + 1};
+    return Mux {.c = n.c, .fwds = n.fwds, .chans = n.chans, .next_id = id + 1, .err = n.err, .opened = m.opened + 1, .slow = m.slow};
 }
+
+// The most channels the server may have open to us at once (-R).
+pub Int max_inbound() { return 64; }
+
+Int inbound_count(List(FC) cs, Int i, Int n) {
+    if (i >= cs.len()) { return n; }
+    return inbound_count(cs, i + 1, if (cs[i].inbound) { n + 1 } else { n });
+}
+
+// The connect to a -R destination blocks the loop while it lasts: the
+// runtime has no connect that returns before it completes, only one with
+// a deadline (5 s per address, 30 s in all). A destination that answers
+// refuses or accepts at once; one that takes 2 s or more to fail (a
+// firewall dropping packets, a host that is down) has its connections
+// refused at once for the next 30 s, so a server that keeps opening them
+// holds the loop for one such connect per 30 s, not one per channel.
+Int slow_ns() { return 2000000000; }
+Int slow_hold_ns() { return 30000000000; }
+
+Int slow_until(List(Int) slow, Int i) { return if (i < slow.len()) { slow[i] } else { 0 }; }
+
+List(Int) slow_set(List(Int) slow, Int i, Int v) {
+    if (i >= slow.len()) { return slow_set(slow.concat([0]), i, v); }
+    return slow[0..i].concat([v]).concat(slow[i + 1..slow.len()]);
+}
+
+Mux with_slow(Mux m, List(Int) slow) { return Mux {.c = m.c, .fwds = m.fwds, .chans = m.chans, .next_id = m.next_id, .err = m.err, .opened = m.opened, .slow = slow}; }

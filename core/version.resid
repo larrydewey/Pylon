@@ -1,0 +1,5 @@
+// Pylon's version, as `pylon --version` prints it. tools/release/release.sh
+// takes the version of a release as its argument; this constant is set to
+// the same value in the commit that is released.
+
+pub Str pylon_version() { return "1.0.0"; }

@@ -11,15 +11,21 @@ import "../core/files.resid";
 @requires(declassify)
 List(Int) shown(List(Secret(UInt(8))) b) { return ints_of(declassify(secret_join(b), "test compares derived keys")); }
 
-// A bootstrap between a client and a pylond, both in this process.
+// A bootstrap between a client and a pylond, both in this process: the
+// SSH session's exchange hash and the host key the client verified, which
+// is one of the host's.
 type Both = { BootC bc; Static s; Boot cb; Boot sb; };
+
+List(Int) the_h() { return sha256_bytes(bytes_of("an SSH exchange hash")); }
+List(Int) host_key() { return sstring(bytes_of("ssh-ed25519")).concat(sstring(sha256_bytes(bytes_of("host")))); }
+List(Int) other_key() { return sstring(bytes_of("ssh-ed25519")).concat(sstring(sha256_bytes(bytes_of("another host")))); }
 
 @requires(declassify)
 Both bootstrapped() {
     BootC bc = boot_client_new();
     Static s = static_new();
-    BootS served = boot_serve(boot_hello(bc), s, 40123);
-    Boot cb = boot_finish(bc, served.reply);
+    BootS served = boot_serve(boot_hello(bc, the_h(), host_key()), s, 40123, [other_key(), host_key()]);
+    Boot cb = boot_finish(bc, the_h(), host_key(), served.reply);
     return Both {.bc = bc, .s = s, .cb = cb, .sb = served.boot};
 }
 
@@ -36,14 +42,45 @@ test "bootstrap: both sides derive the same psk" {
 test "bootstrap: a malformed hello or reply is refused" {
     Both b = bootstrapped();
     Static s = static_new();
-    expect(boot_serve([1, 2, 3], s, 1).boot.ok).toEqual(false);
-    expect(boot_finish(b.bc, [1, 2, 3]).ok).toEqual(false);
+    expect(boot_serve([1, 2, 3], s, 1, [host_key()]).boot.ok).toEqual(false);
+    expect(boot_finish(b.bc, the_h(), host_key(), [1, 2, 3]).ok).toEqual(false);
+    // A v1 hello is refused with a reason the client can show.
+    BootS v1 = boot_serve(bytes_of("PYLON1").concat(b.bc.c.pub).concat(b.bc.kem.ek), s, 1, [host_key()]);
+    expect(v1.boot.ok).toEqual(false);
+    expect(str_contains(boot_refusal(v1.reply), "version 2")).toEqual(true);
+}
+
+// SPEC 9.7: a bootstrap relayed by another server (whose host key the
+// client verified) to this host's pylond is refused, and one whose host
+// key or exchange hash was changed on the way leaves the two sides with
+// different secrets.
+@requires(declassify)
+test "bootstrap: bound to the SSH session and to this host's key" {
+    BootC bc = boot_client_new();
+    Static s = static_new();
+    BootS relayed = boot_serve(boot_hello(bc, the_h(), other_key()), s, 1, [host_key()]);
+    expect(relayed.boot.ok).toEqual(false);
+    expect(str_contains(boot_refusal(relayed.reply), "not one of this host's")).toEqual(true);
+    expect(str_contains(boot_refusal(boot_serve(boot_hello(bc, the_h(), host_key()), s, 1, []).reply), "none of this host's SSH host keys")).toEqual(true);
+    // The hello rewritten to name this host's key: pylond serves it, but
+    // the client derived its psk from the key it verified.
+    BootS rewritten = boot_serve(boot_hello(bc, the_h(), host_key()), s, 1, [host_key()]);
+    Boot cb = boot_finish(bc, the_h(), other_key(), rewritten.reply);
+    expect(rewritten.boot.ok && cb.ok).toEqual(true);
+    expect(hex_encode(shown(cb.psk)) == hex_encode(shown(rewritten.boot.psk))).toEqual(false);
+    // Another exchange hash: another psk.
+    Boot ch = boot_finish(bc, sha256_bytes(bytes_of("another session")), host_key(), rewritten.reply);
+    expect(hex_encode(shown(ch.psk)) == hex_encode(shown(rewritten.boot.psk))).toEqual(false);
+    // A hello too short for its declared host key, or with none.
+    List(Int) hello = boot_hello(bc, the_h(), host_key());
+    expect(boot_serve(hello[0..hello.len() - 1], s, 1, [host_key()]).boot.ok).toEqual(false);
+    expect(boot_serve(boot_hello(bc, the_h(), []), s, 1, [[]]).boot.ok).toEqual(false);
 }
 
 @requires(declassify)
 test "handshake: mirrored keys, data both ways, tamper and replay refused" {
     Both b = bootstrapped();
-    Pending p = hs_init(b.cb, b.bc.c, 1000000000);
+    Pending p = hs_init(b.cb, b.bc.c, 1, 1000000000);
     expect(p.pkt.len()).toEqual(init_len());
     List(Int) mk = mac1_key(b.sb.s_pub, b.sb.psk);
     expect(mac1_ok(mk, p.pkt)).toEqual(true);
@@ -72,7 +109,7 @@ test "handshake: mirrored keys, data both ways, tamper and replay refused" {
 test "handshake: a client without the bootstrap secret fails mac1 and the handshake" {
     Both b = bootstrapped();
     Both other = bootstrapped();
-    Pending p = hs_init(other.cb, other.bc.c, 1000000000);
+    Pending p = hs_init(other.cb, other.bc.c, 1, 1000000000);
     expect(mac1_ok(mac1_key(b.sb.s_pub, b.sb.psk), p.pkt)).toEqual(false);
     expect(hs_respond(b.sb, b.s, p.pkt).keys.ok).toEqual(false);
 }
@@ -80,10 +117,34 @@ test "handshake: a client without the bootstrap secret fails mac1 and the handsh
 @requires(declassify)
 test "handshake: a corrupted response is refused" {
     Both b = bootstrapped();
-    Pending p = hs_init(b.cb, b.bc.c, 1000000000);
+    Pending p = hs_init(b.cb, b.bc.c, 1, 1000000000);
     Answered a = hs_respond(b.sb, b.s, p.pkt);
     List(Int) r = a.resp[0..60].concat([a.resp[60] ^ 1]).concat(a.resp[61..a.resp.len()]);
     expect(hs_finish(b.cb, b.bc.c, p, r).ok).toEqual(false);
+}
+
+// PR-5: the stamp is opened after two X25519 and before the rest, and is
+// a counter, not a clock.
+@requires(declassify)
+test "handshake: the stamp's counter, opened before the asymmetric work" {
+    Both b = bootstrapped();
+    Pending p = hs_init(b.cb, b.bc.c, 41, 5000000000);
+    HsOpened o = hs_open(b.sb, b.s, p.pkt);
+    expect(o.ok).toEqual(true);
+    expect(stamp_counter(o.stamp)).toEqual(41);
+    expect(stamp_counter(hs_open(b.sb, b.s, hs_init(b.cb, b.bc.c, 42, 0).pkt).stamp)).toEqual(42);
+    // The response under a chosen index; the keys carry it.
+    Answered a = hs_answer(b.sb, o, 12345);
+    expect(a.keys.my_idx).toEqual(12345);
+    SessionKeys kc = hs_finish(b.cb, b.bc.c, p, a.resp);
+    expect(kc.ok && kc.their_idx == 12345).toEqual(true);
+    // The indices are in the transcript: a response whose index was
+    // changed on the way is refused.
+    List(Int) moved = a.resp[0..4].concat([a.resp[4] ^ 1]).concat(a.resp[5..a.resp.len()]);
+    expect(hs_finish(b.cb, b.bc.c, p, moved).ok).toEqual(false);
+    // So is an init whose index was changed (its sealed stamp's aad).
+    List(Int) init2 = p.pkt[0..4].concat([p.pkt[4] ^ 1]).concat(p.pkt[5..p.pkt.len()]);
+    expect(hs_open(b.sb, b.s, init2).ok).toEqual(false);
 }
 
 test "replay window: new, repeated, old and far-behind counters" {
@@ -105,7 +166,7 @@ test "replay window: new, repeated, old and far-behind counters" {
 @requires(declassify)
 test "padding: payloads padded to multiples of 64 bytes, recovered exactly" {
     Both b = bootstrapped();
-    Pending p = hs_init(b.cb, b.bc.c, 1000000000);
+    Pending p = hs_init(b.cb, b.bc.c, 1, 1000000000);
     Answered a = hs_respond(b.sb, b.s, p.pkt);
     SessionKeys kc = hs_finish(b.cb, b.bc.c, p, a.resp);
     List(Int) one = data_seal(kc, 1, [2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 97]);
@@ -123,7 +184,7 @@ test "padding: payloads padded to multiples of 64 bytes, recovered exactly" {
 test "cookie: sealed to the client, then mac2 binds the init to it" {
     Both b = bootstrapped();
     Both other = bootstrapped();
-    Pending p0 = hs_init(b.cb, b.bc.c, 1000000000);
+    Pending p0 = hs_init(b.cb, b.bc.c, 1, 1000000000);
     List(Int) secret = random_bytes(32);
     List(Int) src = [127, 0, 0, 1, 200, 10];
     List(Int) cookie = cookie_of(secret, src);
@@ -136,7 +197,7 @@ test "cookie: sealed to the client, then mac2 binds the init to it" {
     expect(hex_encode(got)).toEqual(hex_encode(cookie));
     // Another client's key cannot open it.
     expect(cookie_open(cookie_key(other.cb.s_pub, other.cb.psk), p0, reply).len()).toEqual(0);
-    Pending p1 = hs_init_c(b.cb, b.bc.c, 1000000001, got);
+    Pending p1 = hs_init_c(b.cb, b.bc.c, 2, 1000000001, got);
     expect(mac2_ok(cookie, p1.pkt)).toEqual(true);
     expect(mac2_ok(cookie_of(secret, [127, 0, 0, 2, 200, 10]), p1.pkt)).toEqual(false);
     expect(mac1_ok(mac1_key(b.sb.s_pub, b.sb.psk), p1.pkt)).toEqual(true);

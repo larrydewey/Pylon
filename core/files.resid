@@ -61,22 +61,64 @@ pub List(Int) refusal(Str why) { return [1].concat(bytes_of(why)); }
 
 // pylond's answer to a get: the file at path from the first chunk the
 // client's hashes do not cover.
-@requires(filesystem(readonly))
+@requires(filesystem)
 // Packed, one byte to a byte: the file is the bulk of it, and as List(Int)
 // it would take eight bytes for each of its bytes.
 pub List(UInt(8)) get_reply(Str path, List(Int) hashes) {
     if (!filesystem.exists(path)) { return bytes_u8(refusal("no such file")); }
     if (filesystem.is_dir(path)) { return bytes_u8(refusal("is a directory")); }
-    List(UInt(8)) data = filesystem.read_bytes_u8(path);
-    return get_reply_of(data, filesystem.size(path), hashes);
+    File f = filesystem.open_rw(path);
+    if (!filesystem.is_open(f)) { return bytes_u8(refusal(not_plain())); }
+    Int size = filesystem.size(f);
+    List(UInt(8)) data = if (size > file_max()) { [] } else { read_n(f, size) };
+    Bool failed = filesystem.read_failed(f);
+    _ = filesystem.close(f);
+    if (size > file_max()) { return bytes_u8(refusal("larger than 64 MiB (the Pylon protocol limit)")); }
+    return get_reply_of(data, if (failed) { -1 } else { size }, hashes);
 }
+
+// The helper touches a file only through a handle opened with no symbolic
+// link anywhere on its path (openat2 RESOLVE_NO_SYMLINKS, O_NOFOLLOW): a
+// link inside $HOME cannot take it to a hidden file (~/.ssh) or out of the
+// tree the path names. open_rw also needs the file writable by the
+// principal and regular.
+Str not_plain() { return "pylond reads and writes only regular files the principal may write, reached without a symbolic link; use SSH (without --pylond) for this one"; }
+
+// n bytes from f's position on (fewer at its end), read with read(2): the
+// helper's seccomp filter has neither pread nor lseek, so the runtime
+// reads at most 64 KiB a call there. Halved until a piece is one call's,
+// so joining the pieces copies each byte log(n / 64 KiB) times.
+@requires(filesystem)
+List(UInt(8)) read_n(File f, Int n) {
+    if (n <= 0) { return []; }
+    if (n <= 65536) { return filesystem.read_some(f, n); }
+    Int h0 = ((n / 2) / 65536) * 65536;
+    Int half = if (h0 == 0) { 65536 } else { h0 };
+    List(UInt(8)) a = read_n(f, half);
+    if (a.len() < half) { return a; }
+    return a.concat(read_n(f, n - half));
+}
+
+// The file at path through such a handle, whole; the size -1 when it could
+// not be opened or read.
+@requires(filesystem)
+OldFile old_file(Str path) {
+    File f = filesystem.open_rw(path);
+    if (!filesystem.is_open(f)) { return OldFile {.data = [], .size = -1}; }
+    Int size = filesystem.size(f);
+    List(UInt(8)) data = if (size > file_max() || size < 0) { [] } else { read_n(f, size) };
+    Bool ok = !filesystem.read_failed(f) && data.len() == size;
+    _ = filesystem.close(f);
+    return OldFile {.data = data, .size = if (ok) { size } else { -1 }};
+}
+type OldFile = { List(UInt(8)) data; Int size; };
 
 // get_reply for the bytes a whole-file read gave, and the size the file
 // has. A read that fails part way gives what it had read: that prefix,
 // sent with its own size and hash, would pass for the whole file, so
 // bytes that are not the whole file are refused.
 pub List(UInt(8)) get_reply_of(List(UInt(8)) data, Int size, List(Int) hashes) {
-    if (data.len() > file_max()) { return bytes_u8(refusal("larger than 64 MiB (the Pylon protocol v1 limit)")); }
+    if (data.len() > file_max()) { return bytes_u8(refusal("larger than 64 MiB (the Pylon protocol limit)")); }
     if (data.len() != size) { return bytes_u8(refusal("cannot read the file whole (a read failed, or it changed while it was read)")); }
     Int start = matching_u8(data, hashes, 0) * file_chunk();
     List(Int) head = [0].concat(u64_be(data.len())).concat(u64_be(start)).concat(bytes_int(sha256g(data)));
@@ -198,35 +240,71 @@ pub List(UInt(8)) xfer_answer_u8(Str home, List(Int) req) {
     if (op == 1) { return if (a.len() % 32 == 0 && a.len() <= 65536) { get_reply(p.path, a) } else { bytes_u8(refusal("malformed request")) }; }
     List(Int) r = if (op == 2) { if (a.len() == 1) { put_open(p.path, a[0] == 1) } else { refusal("malformed request") } }
         else { if (op == 3) { if (a.len() == 8) { put_start(p.path, be64_at(a, 0)) } else { refusal("malformed request") } }
-        else { if (op == 4) { if (a.len() == 0 || filesystem.append_bytes(p.path, a)) { [0] } else { refusal("cannot write the file") } }
+        else { if (op == 4) { put_append(p.path, a) }
         else { if (a.len() == 40) { put_check(p.path, be64_at(a, 0), a[8..40]) } else { refusal("malformed request") } } } };
     return bytes_u8(r);
 }
 
 // put-open: the size of what is there and (to resume) its chunk hashes.
-@requires(filesystem(readonly))
+@requires(filesystem)
 List(Int) put_open(Str path, Bool resume) {
     if (filesystem.is_dir(path)) { return refusal("is a directory"); }
     Bool keep = resume && filesystem.exists(path);
-    List(UInt(8)) old = if (keep) { filesystem.read_bytes_u8(path) } else { [] };
-    List(Int) hs = if (old.len() <= file_max()) { chunk_hashes_u8(old, 0, []) } else { [] };
-    return [0].concat(u64_be(old.len())).concat(u32_be(hs.len() / 32)).concat(hs);
+    OldFile o = if (keep) { old_file(path) } else { OldFile {.data = [], .size = 0} };
+    if (o.size < 0) { return refusal(not_plain()); }
+    List(Int) hs = if (o.data.len() <= file_max()) { chunk_hashes_u8(o.data, 0, []) } else { [] };
+    return [0].concat(u64_be(o.data.len())).concat(u32_be(hs.len() / 32)).concat(hs);
 }
 
 // put-start: the file cut back to the chunks both sides share (or emptied).
+// A new file is made with create_new (O_EXCL: never through a link at its
+// name), then must open without a link anywhere on its path (open_rw), or
+// it is removed again; an existing one must open so before it is cut. The
+// cut itself goes by path, as append does (below). (create(path, mode)
+// would do it in one step, but needs fchmod, which the helper's seccomp
+// filter refuses.)
 @requires(filesystem)
 List(Int) put_start(Str path, Int start) {
     if (start < 0) { return refusal("malformed request"); }
-    if (start == 0) { return if (filesystem.write_bytes(path, [])) { [0] } else { refusal("cannot write the file") }; }
-    List(UInt(8)) old = if (filesystem.exists(path) && !filesystem.is_dir(path)) { filesystem.read_bytes_u8(path) } else { [] };
-    if (old.len() < start) { return refusal("the file changed during the transfer"); }
-    if (old.len() == start) { return [0]; }
-    return if (filesystem.write_bytes(path, old[0..start])) { [0] } else { refusal("cannot write the file") };
+    if (filesystem.is_dir(path)) { return refusal("is a directory"); }
+    Bool had = filesystem.exists(path);
+    OldFile o = if (start == 0) { OldFile {.data = [], .size = if (had) { plain(path) } else { 0 }} } else { old_file(path) };
+    if (o.size < 0) { return refusal(not_plain()); }
+    if (o.size < start) { return refusal("the file changed during the transfer"); }
+    if (start > 0 && o.size == start) { return [0]; }
+    if (!had) {
+        File f = filesystem.create_new(path);
+        if (!filesystem.is_open(f)) { return refusal(not_plain()); }
+        _ = filesystem.close(f);
+        if (plain(path) < 0) { _ = filesystem.remove(path); return refusal(not_plain()); }
+    }
+    return if (filesystem.write_bytes(path, o.data[0..start])) { [0] } else { refusal("cannot write the file") };
+}
+
+// 0 when the file at path opens without a symbolic link on its path, -1
+// when it does not.
+@requires(filesystem)
+Int plain(Str path) {
+    File f = filesystem.open_rw(path);
+    if (!filesystem.is_open(f)) { return -1; }
+    _ = filesystem.close(f);
+    return 0;
+}
+
+// append: the bytes at the end of the file put-start made. It must still
+// open without a link (open_rw); the append itself goes by path, so a
+// process of the principal's that swapped a link in between could move
+// it, but such a process can write those files itself.
+@requires(filesystem)
+List(Int) put_append(Str path, List(Int) a) {
+    if (a.len() == 0) { return [0]; }
+    if (plain(path) < 0) { return refusal(not_plain()); }
+    return if (filesystem.append_bytes(path, a)) { [0] } else { refusal("cannot write the file") };
 }
 
 // check: the whole file against the size and hash the client promised.
-@requires(filesystem(readonly))
+@requires(filesystem)
 List(Int) put_check(Str path, Int size, List(Int) hash) {
-    List(UInt(8)) got = filesystem.read_bytes_u8(path);
-    return if (got.len() == size && same_bytes(bytes_int(sha256g(got)), hash)) { [0] } else { refusal("the file does not match what was sent") };
+    OldFile o = old_file(path);
+    return if (o.size == size && same_bytes(bytes_int(sha256g(o.data)), hash)) { [0] } else { refusal("the file does not match what was sent") };
 }

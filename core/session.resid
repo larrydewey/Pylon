@@ -111,13 +111,27 @@ pub Chan exec(Chan ch, Str command) { return request(ch, "exec", sstr(command));
 // A pseudo-terminal (RFC 4254 6.2) of the given size, then a shell. The
 // terminal modes are left to the server's defaults (only TTY_OP_END).
 @requires(network, declassify, clock(readonly))
-pub Chan shell(Chan ch, Str term, Int cols, Int rows) {
+pub Chan shell(Chan ch, Str term, Int cols, Int rows) { return on_pty(ch, term, cols, rows, "shell", []); }
+
+// COMMAND on a pseudo-terminal (`pylon -t`), as a shell is: its output
+// and error output come back as one stream, the way a terminal shows them.
+@requires(network, declassify, clock(readonly))
+pub Chan pty_exec(Chan ch, Str term, Int cols, Int rows, Str command) { return on_pty(ch, term, cols, rows, "exec", sstr(command)); }
+
+@requires(network, declassify, clock(readonly))
+Chan on_pty(Chan ch, Str term, Int cols, Int rows, Str kind, List(Int) data) {
     List(Int) pty = sstr(term).concat(u32_be(cols)).concat(u32_be(rows)).concat(u32_be(0)).concat(u32_be(0)).concat(sstring([0]));
     Chan p = request(ch, "pty-req", pty);
     if (!chan_ok(p)) { return p; }
-    Chan s = request(p, "shell", []);
+    Chan s = request(p, kind, data);
     return Chan {.c = s.c, .remote = s.remote, .window = s.window, .wmax = s.wmax, .rwin = s.rwin, .rmax = s.rmax, .status = s.status, .closed = s.closed, .raw = true, .capture = s.capture, .inbox = s.inbox, .taken = s.taken, .err = s.err};
 }
+
+// The account's shell with no pseudo-terminal (`pylon -T`): what is typed
+// (or piped) is its standard input, and its error output is escaped as a
+// command's is.
+@requires(network, declassify, clock(readonly))
+pub Chan plain_shell(Chan ch) { return request(ch, "shell", []); }
 
 // The channel's data from here on written to standard output as it
 // arrives (a terminal's, or a command's on the CLI), starting with what
@@ -454,5 +468,8 @@ pub Chan interact(Chan ch0, Int cols, Int rows, Bool in_eof, Keys k, App app) {
     Int nc = if (app.on) { if (ai.cols > 0) { ai.cols } else { cols } } else { resid_term_cols() };
     Int nr = if (app.on) { if (ai.rows > 0) { ai.rows } else { rows } } else { resid_term_rows() };
     Chan d = if (nc != cols || nr != rows) { window_change(b, nc, nr) } else { b };
-    return interact(d, nc, nr, now_eof, k3, App {.on = app.on, .buf = ai.rest});
+    // A keepalive when the server has been quiet (transport.resid); a dead
+    // link ends the session with the connection's error.
+    Chan e = if (chan_ok(d) && !d.closed) { with_conn(d, keep_alive(d.c)) } else { d };
+    return interact(e, nc, nr, now_eof, k3, App {.on = app.on, .buf = ai.rest});
 }

@@ -20,8 +20,8 @@ SSH side of Termux.
 - **Pylon-to-Pylon when possible.** After an SSH login, Pylon can push a
   signed, hash-verified `pylond` to the host over the same connection and
   move the session onto a roaming, post-quantum, forward-secret UDP
-  protocol whose keys are agreed inside the verified SSH connection (in
-  v1 not yet bound to its exchange hash, SPEC 9.7), with persistent sessions you can
+  protocol whose keys are agreed inside the verified SSH connection and
+  bound to it (its exchange hash and the host key verified, SPEC 9.7), with persistent sessions you can
   re-attach from any of your devices (phase 2).
 
 An illustrated overview is at <https://larrydewey.github.io/Pylon/> (source in `docs/`).
@@ -35,23 +35,23 @@ Phase 0: the SSH transport core and the `pylon` command-line client.
 
 | | |
 |---|---|
-| Key exchange | `mlkem768x25519-sha256` (post-quantum hybrid, ML-KEM-768 from Resid) first, then `curve25519-sha256`; strict kex and ext-info |
+| Key exchange | `mlkem768x25519-sha256` (post-quantum hybrid, ML-KEM-768 from Resid) first, then `curve25519-sha256`; strict kex and ext-info. Once a host negotiates the hybrid, Pylon records it (`$PYLON_HOME/pq_hosts`, 0600) and from then on offers that host nothing else: a server that later offers only classical key exchange is refused before any key exchange, naming the way out (`pylon pq [-p PORT] HOST allow-classical`); `pylon pq HOST require` sets the record by hand, `show` displays it, `--require-pq` refuses classical key exchange for one connection; each host and port, jump hosts included, has its own record; a connection that started post-quantum never rekeys to a classical method |
 | Host keys | `ssh-ed25519`, `ecdsa-sha2-nistp256/384`, `rsa-sha2-512/256` (RSA ≥ 2048) |
 | Ciphers | `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com` (AES-GCM first on CPUs with AES and carry-less multiply instructions, where it is several times faster) |
 | Authentication | agent keys over `SSH_AUTH_SOCK`, session-bound, host-bound; OpenSSH user certificates the agent holds (offered first; expired ones and ones for another user are left out and named). A refused login names every key offered and the exact `pylon authorize` command that lets it in |
 | Letting keys in | `pylon authorize [--ca] USER@HOST [KEY-LINE...]`, from a device that can already log in: appends keys (the agent's, or those given) to the account's `~/.ssh/authorized_keys` only if missing, never removes or rewrites one, and repairs what makes sshd ignore the file (Windows line endings, a missing final newline, modes others can write; ownership it cannot fix is reported). `--ca` trusts a CA's user certificates for USER (`cert-authority,principals="USER"`) |
-| Sessions | exec (stdout, escaped stderr, exit status) and interactive shells on a pty (resize, paste); flow control both ways; rekeying started by either side (Pylon starts one after 1 GiB, an hour or 2^31 packets) |
+| Sessions | exec (stdout, escaped stderr, exit status) and interactive shells on a pty (resize, paste); flow control both ways; rekeying started by either side (Pylon starts one after 1 GiB, an hour or 2^31 packets); keepalives (`keepalive@openssh.com` after 15 s of silence, in shells and `-N`; three unanswered end the connection with "no answer from HOST for 45 s" and exit status 255, and the app offers to reconnect) |
 | Keystroke timing | obfuscated by default: 20 ms ticks, one-size chaff (PING or IGNORE), checked on the wire; `--no-obfuscate-keystrokes` opts out |
 | Port forwarding | `-N` with `-L [127.0.0.1:]PORT:HOST:HOSTPORT`, `-D [127.0.0.1:]PORT` (SOCKS5, host names validated), `-R [localhost:]RPORT:HOST:HOSTPORT` (server binds loopback; only requested ports, each to its own destination); loopback binds only |
 | Files | `pylon sftp USER@HOST[:DIR]`: an interactive browser (`ls`, `cd`, `stat`, `mkdir`, `rm [-r]`, `mv`, `cp [-r]`, `cut`/`copy` then `paste`, `get`, `put`, `lls`/`lcd`); moves and copies never replace what exists (a copy pasted beside its original becomes `NAME copy`), trees are walked without following symbolic links, a directory is never copied into itself, names shown escaped and typed back as `\xHH`; the app's Files page does the same over `pylon sftp --app` (downloads and uploads through Android's document picker, no storage permission). `pylon get USER@HOST:REMOTE LOCAL`, `pylon put [--force] LOCAL USER@HOST:REMOTE` (SFTP v3, many requests in flight so the link and not the round trip sets the speed; an IPv6 host in brackets, `USER@[ADDR]:REMOTE`); a local file is never replaced without `--force`, nor a remote one by `put` over SFTP; server messages shown escaped; over the Pylon protocol (`--pylond DIR`) resumable with `--resume` (per-chunk hashes, the whole file's hash checked) |
 | Jump hosts | `-J USER@JUMP[:PORT]` on any command: the jump host is verified under its own pins, the target under its own, end to end through a direct-tcpip channel; no agent forwarding |
-| Pylon protocol (experimental) | `--pylond DIR USER@HOST` (a terminal) or `--pylond DIR -N -L/-D/-R ...`: pushes the host's `pylond` build from DIR over SSH (hash-addressed, 0500 in a 0700 `~/.cache/pylon`), bootstraps a post-quantum UDP session through the SSH channel (to the address SSH reached: a host name, IPv4 or IPv6), closes SSH; terminals keep running in a per-user session daemon (`--sessions`, `--attach`, `--session ID`, `--ephemeral`), roam across address changes, rekey every 2 minutes, reconnect at once after the device slept and say so while the host does not answer (SPEC 9.8); packets padded to 64 bytes; silent to unauthenticated datagrams, and under load a cookie (`mac2`) before any asymmetric work (SPEC 9.7) |
-| `pylond` releases | pushed only as a release signed by k of n pinned Ed25519 release keys, in an RFC 9162 transparency log (inclusion proof under a tree head signed by the log key, consistent with the newest head seen), with a release counter that never goes back; verified offline from the files shipped beside `pylond`, before anything reaches the host; `pylon pylond-check DIR [PROOF]`; `tools/release` makes keys, manifests, signatures, the log and proofs; code images reproducible (SPEC 8.2.1). Three release keys are pinned (any two sign) and one log key; until a release signed by them is published, only `--pylond-roots ROOTS` or `--pylond-unverified` (developer options, announced) push a `pylond` |
+| Pylon protocol (experimental) | `--pylond DIR USER@HOST` (a terminal) or `--pylond DIR -N -L/-D/-R ...`: pushes the host's `pylond` build from DIR over SSH (hash-addressed, 0500 in a 0700 `~/.cache/pylon`), bootstraps a post-quantum UDP session through the SSH channel (to the address SSH reached: a host name, IPv4 or IPv6), closes SSH; terminals keep running in a per-user session daemon (`--sessions`, `--attach`, `--session ID`, `--ephemeral`), roam across address changes, rekey every 2 minutes, reconnect at once after the device slept and say so while the host does not answer (SPEC 9.8); packets padded to 64 bytes; silent to unauthenticated datagrams, and under load a cookie (`mac2`) before any asymmetric work (SPEC 9.7). Protocol version 2: the bootstrap is bound to the SSH session (pylond refuses a host key that is not its host's, so a bootstrap relayed from another server fails); rekeys switch keys only on the client's first packet under them (so they complete over slow paths); a new address is followed only after it answers a path challenge; a connection ends after 12 hours (the session kept for a fresh login); pylond shapes its echoes on 20 ms ticks with chaff while the client types. Modelled in ProVerif (`docs/model/pylon_v2.pv`); off by default until an external review |
+| `pylond` releases | pushed only as a release signed by k of n pinned Ed25519 release keys, in an RFC 9162 transparency log (inclusion proof under a tree head signed by the log key, consistent with the newest head seen), with a release counter that never goes back; verified offline from the files shipped beside `pylond`, before anything reaches the host; `pylon pylond-check DIR [PROOF]`; `tools/release` makes keys, manifests, signatures, the log and proofs; code images reproducible (SPEC 8.2.1). Three release keys are pinned (any two sign) and one log key; every release since 0.2 ships its signed `pylond` builds, manifest and log proof; `--pylond-roots ROOTS` and `--pylond-unverified` (developer options, announced) push a local build |
 | Host trust | pinned keys (`pylon pin HOST FINGERPRINT`, where FINGERPRINT is `SHA256:...`, `ssh-keygen -lf` output as arguments or pasted with `-`, or the QR payload `pylon-hostkey/1 HOST[:PORT] SHA256:...` of SPEC 6.1.4; re-pinning replaces the old key), host certificates from a CA you trust for the name (`pylon ca PATTERN 'ALG BASE64'`, PATTERN a host, `*.domain` or `*`; host type, exact principal, validity window and no critical options checked), or SSHFP records validated by Pylon's own DNSSEC validator from the IANA root anchors (RSA/SHA-256, ECDSA P-256/P-384, Ed25519; NSEC and NSEC3 denial; a secure match pins the key, anything insecure, bogus or indeterminate never does and is shown; `pylon sshfp HOST`; SPEC 6.4); a changed key names the old pin; `pylon history [HOST]`; `pylon share HOST` shows a host's pin as that QR payload (text and a QR code on the terminal) for another device to scan |
 | Key material | `Secret(UInt(8))` throughout; K handled in constant time, including its mpint encoding (SPEC A, I4) |
 | Local shell | `pylon-local` (SPEC 13): a shell on the device that cannot reach Pylon's files, the agent, Pylon's processes or the network. Linux: an empty environment and new user, mount, pid and network namespaces with a root of its own (system directories read-only, its own home at `~/.local/share/pylon-local/home`); Android: an `isolatedProcess` service (its own UID, no permissions, no storage), not yet verified on a device. No SSH from it yet |
 | Links | web addresses in the terminal are underlined; a tap or click shows the site and the whole address exactly as it opens (ASCII only: `xn--` names, percent-encoding), warns of a user name before the site, look-alike letters, a numeric address or plain `http`, and opens it in the browser only when asked (SPEC 12). http and https only; OSC 8 hyperlinks stay plain text |
-| App | several sessions to one host, numbered, with a switcher; sessions pylond keeps listed under Sessions (remembered across runs, or asked of the host with `pylon --app --sessions`, a fresh login) and picked up with a tap; a keys row of your choosing (navigation keys, F1-F12, symbols); pinch to zoom; saved commands; notifications in the background when a session ends or rings (the host's name only, nothing it sent); port forwards saved per host (on a phone, local ports open only after a warning that other apps can reach them) |
+| App | several sessions to one host, numbered, with a switcher; sessions pylond keeps listed under Sessions (remembered across runs, or asked of the host with `pylon --app --sessions`, a fresh login) and picked up with a tap; a keys row of your choosing (navigation keys, F1-F12, symbols); pinch to zoom; saved commands; notifications in the background when a session ends or rings (the host's name only, nothing it sent); port forwards saved per host (on a phone, local ports open only after a warning that other apps can reach them); scrollback search (the search button or Ctrl+Shift+F: matches highlighted, stepped through as it scrolls back); a "Run on connect" command per host (such as `tmux new -A -s main`), typed once into each new shell; hosts imported from a pasted `~/.ssh/config` (Host, HostName, User, Port) or another Pylon's JSON export, and exported the same way (imported hosts are never pinned: each still needs its key pinned from a source you trust); on Android, an app lock with the screen lock (fingerprint, face or PIN on opening and after 0, 1 or 5 minutes away; nothing of your sessions shows until then, while they keep running); an SSH connection that stops answering its keepalives is reported, with "Reconnect (new shell)", a fresh login; the app's files are the owner's alone (0600), saved commands stored unencrypted (said so in the editor); Symbolon's signing requests accepted only from Symbolon's package |
 | Linux desktop | the app as tabs and splits (SPEC 15): a session per pane, each resized to its pane, Ctrl+Shift shortcuts never sent to the host, closing a pane ends its session. `flutter build linux` needs GTK 3 development files |
 
 Tested against OpenSSH 9.6, against OpenSSH 10.6p2 in CI (`openssh10`
@@ -68,8 +68,9 @@ known-answer tests for the key derivation in `tests/kex_test.resid`, the
 transparency log against the Certificate Transparency reference vectors
 in `tests/release_test.resid`, the DNSSEC validator over recorded signed
 answers and published known answers in `tests/dnssec_test.resid`, and a
-mutation fuzzer in `tests/fuzz_proxy.py`. Live DNSSEC against the real
-root has not been exercised yet (the build sandbox has no DNS on port 53).
+mutation fuzzer in `tests/fuzz_proxy.py`. The DNSSEC validator meets the
+real root weekly in CI (`dnssec-live` workflow, `tests/dnssec_live.sh`:
+each name's verdict compared with a validating resolver's).
 
 Without an sshd that has ML-KEM (OpenSSH before 9.9), the hybrid is
 checked against a reference server built on OpenSSL's primitives
@@ -117,14 +118,23 @@ Two things, once per server:
    per server instead: Symbolon's certificates are then accepted, and
    new keys need no server changes.
 
-Options: `-p PORT`, `--allow-no-strict` (exception for a target server
+Options: `-p PORT`, `-l USER`, `-t` (COMMAND on a pseudo-terminal), `-T` (the shell without one; input may be a pipe), `-F FILE` / `-F none`, `--require-pq`, `-h`/`--help`, `--version`, `--allow-no-strict` (exception for a target server
 without the Terrapin fix, shown as a warning; never applied to a `-J` jump host), `--no-obfuscate-keystrokes`, `-N -L
 [127.0.0.1:]PORT:HOST:HOSTPORT`, `-D [127.0.0.1:]PORT`, `-R
 [localhost:]RPORT:HOST:HOSTPORT` (each repeatable), `-J USER@JUMP[:PORT]`, `--pylond DIR` (experimental, a terminal or `-N` with `-L`/`-D`/`-R`;
 DIR holds `pylond-x86_64`/`pylond-aarch64` and their signed release,
 `pylond.release` and `pylond.proof`), `--pylond-roots ROOTS` and
 `--pylond-unverified` (developer options for a local `pylond`). With no COMMAND, `pylon
-USER@HOST` opens an interactive shell. Pinned keys live in
+USER@HOST` opens an interactive shell. `~/.ssh/config` is read for
+`Host` (with `*`, `?`, `!`), `HostName`, `User`, `Port` and a one-hop
+`ProxyJump`, and nothing else (no Include, ProxyCommand, LocalCommand or
+Match); command-line values win, and host trust (pins, CAs, SSHFP, the
+post-quantum record) always applies to the resolved HostName, never the
+alias. `-R`: a server may hold at most 64 forwarded connections open at
+once (more are refused as a resource shortage), and a destination that is
+slow to fail is refused at once for 30 s. Connection errors say whether
+the name did not resolve, nothing answered in time, or the connection was
+refused or unreachable. Pinned keys live in
 `$PYLON_HOME/known_hosts` (default `~/.config/pylon/known_hosts`). A host
 with no pin is looked up for SSHFP records through the resolvers of
 `/etc/resolv.conf` (or `PYLON_DNS=IP[:PORT],...`); Pylon checks every

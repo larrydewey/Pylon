@@ -15,6 +15,9 @@
 //
 //   pylon sshfp HOST
 //       What DNSSEC-validated DNS says of HOST's SSHFP records (SPEC 6.1.2).
+//
+//   pylon pq [-p PORT] HOST [require|allow-classical|show]
+//       Whether HOST must use post-quantum key exchange (core/known.resid).
 
 import "crypto.resid";
 import "../core/dns.resid";
@@ -40,6 +43,8 @@ import "../core/files.resid";
 import "../core/release.resid";
 import "../core/release_gate.resid";
 import "../core/addr.resid";
+import "../core/sshconfig.resid";
+import "../core/version.resid";
 import "sftp_shell.resid";
 
 type Opts = { Int port; Bool no_strict; Bool no_obfuscate; Bool no_cmd; Bool force; Str jump; Str pylond; List(Str) pflags; List(Str) fwds; List(Str) rest; Str err; };
@@ -51,8 +56,18 @@ Opts parse(Int i, Opts o) {
     if (a == "-p" && i + 1 < args.count()) {
         Str v = args.get(i + 1);
         if (!str_is_int(v) || str_parse_int(v) < 1 || str_parse_int(v) > 65535) { return Opts {.port = o.port, .no_strict = o.no_strict, .no_obfuscate = o.no_obfuscate, .no_cmd = o.no_cmd, .force = o.force, .jump = o.jump, .pylond = o.pylond, .pflags = o.pflags, .fwds = o.fwds, .rest = [], .err = "bad port " + v}; }
-        return parse(i + 2, Opts {.port = str_parse_int(v), .no_strict = o.no_strict, .no_obfuscate = o.no_obfuscate, .no_cmd = o.no_cmd, .force = o.force, .jump = o.jump, .pylond = o.pylond, .pflags = o.pflags, .fwds = o.fwds, .rest = [], .err = ""});
+        return parse(i + 2, Opts {.port = str_parse_int(v), .no_strict = o.no_strict, .no_obfuscate = o.no_obfuscate, .no_cmd = o.no_cmd, .force = o.force, .jump = o.jump, .pylond = o.pylond, .pflags = o.pflags.concat(["port-given"]), .fwds = o.fwds, .rest = [], .err = ""});
     }
+    // -l USER and -F FILE (an ssh_config, or none) are applied by
+    // resolve_targets; -t forces a pseudo-terminal for a COMMAND, -T runs
+    // the shell without one.
+    if (a == "-l" && i + 1 < args.count()) { return parse(i + 2, with_flag(o, "l=" + args.get(i + 1))); }
+    if (a == "-F" && i + 1 < args.count()) { return parse(i + 2, with_flag(o, "F=" + args.get(i + 1))); }
+    if (a == "-t") { return parse(i + 1, with_flag(o, "tty")); }
+    if (a == "-T") { return parse(i + 1, with_flag(o, "notty")); }
+    if (a == "--require-pq") { return parse(i + 1, with_flag(o, "require-pq")); }
+    if (a == "-h" || a == "--help") { return parse(i + 1, with_flag(o, "help")); }
+    if (a == "--version") { return parse(i + 1, with_flag(o, "version")); }
     if (a == "-J" && i + 1 < args.count()) { return parse(i + 2, Opts {.port = o.port, .no_strict = o.no_strict, .no_obfuscate = o.no_obfuscate, .no_cmd = o.no_cmd, .force = o.force, .jump = args.get(i + 1), .pylond = o.pylond, .pflags = o.pflags, .fwds = o.fwds, .rest = [], .err = ""}); }
     if (a == "--pylond" && i + 1 < args.count()) { return parse(i + 2, Opts {.port = o.port, .no_strict = o.no_strict, .no_obfuscate = o.no_obfuscate, .no_cmd = o.no_cmd, .force = o.force, .jump = o.jump, .pylond = args.get(i + 1), .pflags = o.pflags, .fwds = o.fwds, .rest = [], .err = ""}); }
     if (a == "--attach" || a == "--ca" || a == "--sessions" || a == "--ephemeral" || a == "--allow-unconfined" || a == "--app" || a == "--resume") { return parse(i + 1, Opts {.port = o.port, .no_strict = o.no_strict, .no_obfuscate = o.no_obfuscate, .no_cmd = o.no_cmd, .force = o.force, .jump = o.jump, .pylond = o.pylond, .pflags = o.pflags.concat([str_slice(a, 2, str_len(a))]), .fwds = o.fwds, .rest = [], .err = ""}); }
@@ -72,42 +87,74 @@ Opts parse(Int i, Opts o) {
     return rest_from(i, o);
 }
 
+Opts with_flag(Opts o, Str f) {
+    return Opts {.port = o.port, .no_strict = o.no_strict, .no_obfuscate = o.no_obfuscate, .no_cmd = o.no_cmd, .force = o.force, .jump = o.jump, .pylond = o.pylond, .pflags = o.pflags.concat([f]), .fwds = o.fwds, .rest = o.rest, .err = o.err};
+}
+
+// The same options with the target's port, jump host and arguments
+// replaced, or with err set.
+Opts with_target(Opts o, Int port, Str jump, List(Str) rest, Str err) {
+    return Opts {.port = port, .no_strict = o.no_strict, .no_obfuscate = o.no_obfuscate, .no_cmd = o.no_cmd, .force = o.force, .jump = jump, .pylond = o.pylond, .pflags = o.pflags, .fwds = o.fwds, .rest = rest, .err = err};
+}
+
 @requires(args)
 Opts rest_from(Int i, Opts o) {
     if (i >= args.count()) { return o; }
     return rest_from(i + 1, Opts {.port = o.port, .no_strict = o.no_strict, .no_obfuscate = o.no_obfuscate, .no_cmd = o.no_cmd, .force = o.force, .jump = o.jump, .pylond = o.pylond, .pflags = o.pflags, .fwds = o.fwds, .rest = o.rest.concat([args.get(i)]), .err = o.err});
 }
 
+// The usage text: on standard error after a mistake (exit 2), on
+// standard output for -h / --help (exit 0).
+List(Str) usage_lines() {
+    return [
+        "usage: pylon [-p PORT] [-l USER] [-F FILE|none] [-t|-T] [--require-pq] [--allow-no-strict]",
+        "                      [--no-obfuscate-keystrokes] [USER@]HOST [COMMAND...]",
+        "       pylon [-p PORT] -N [-L [127.0.0.1:]PORT:HOST:HOSTPORT] [-D [127.0.0.1:]PORT]",
+        "                       [-R [localhost:]RPORT:HOST:HOSTPORT] ... USER@HOST",
+        "       pylon get [-p PORT] [--force] USER@HOST:REMOTE LOCAL",
+        "       pylon put [-p PORT] [--force] LOCAL USER@HOST:REMOTE",
+        "       pylon sftp [-p PORT] USER@HOST[:DIR]   browse, move and copy files (help inside lists the commands)",
+        "       pylon get/put --pylond DIR [--resume] ...   over the Pylon protocol, resumable",
+        "       pylon --pylond DIR [-N -L/-D/-R ...] USER@HOST   a terminal or forwards over the",
+        "                       Pylon protocol (experimental; with -J, HOST as an IP address)",
+        "                       DIR holds pylond-x86_64, pylond-aarch64 and the signed release",
+        "                       (pylond.release, pylond.proof), checked before pylond is pushed;",
+        "                       for a local build: --pylond-roots ROOTS or --pylond-unverified",
+        "                       --attach: pick up a session pylond keeps unattended;",
+        "                       --session ID: pick up that one (the ID pylon names when a link is gone)",
+        "       pylon pylond-check DIR [PROOF]          check DIR's release (PROOF: a newer log proof)",
+        "       any of these with -J USER@JUMP[:PORT] to go through a jump host",
+        "       pylon authorize [-p PORT] [--ca] USER@HOST [KEY-LINE...|-]",
+        "                       from a device that can log in: add keys to HOST's authorized_keys",
+        "                       (only appending), and fix what makes sshd ignore them; no KEY-LINE:",
+        "                       the agent's keys; --ca: trust certificates a CA signs for USER",
+        "       pylon share [-p PORT] HOST              HOST's pin as a QR code, for another device to scan",
+        "       pylon pin [-p PORT] HOST FINGERPRINT   (replaces any key pinned for HOST)",
+        "                       FINGERPRINT: SHA256:..., ssh-keygen -lf lines, or - to paste them",
+        "       pylon pin [-p PORT] 'pylon-hostkey/1 HOST[:PORT] SHA256:...'   a scanned QR payload",
+        "       pylon sshfp HOST                        HOST's SSHFP records, DNSSEC-validated",
+        "       pylon history [HOST]                    what happened to pins",
+        "       pylon pins                              every pinned key",
+        "       pylon ca [PATTERN 'ALG BASE64']         trust a host CA for PATTERN (host, *.domain, *)",
+        "       pylon pq [-p PORT] HOST [require|allow-classical|show]",
+        "                       whether HOST must use post-quantum key exchange (recorded on its first",
+        "                       post-quantum login; --require-pq: refuse classical for this connection)",
+        "       pylon -h | --help | --version",
+        "       -l USER: the user when HOST has none; -F FILE: an ssh_config to read HostName, User,",
+        "       Port and ProxyJump from (default ~/.ssh/config; -F none reads none); -t: COMMAND on a",
+        "       pseudo-terminal; -T: the shell without one"
+    ];
+}
+
 Int usage() {
-    eprintln("usage: pylon [-p PORT] [--allow-no-strict] [--no-obfuscate-keystrokes] USER@HOST [COMMAND...]");
-    eprintln("       pylon [-p PORT] -N [-L [127.0.0.1:]PORT:HOST:HOSTPORT] [-D [127.0.0.1:]PORT]");
-    eprintln("                       [-R [localhost:]RPORT:HOST:HOSTPORT] ... USER@HOST");
-    eprintln("       pylon get [-p PORT] [--force] USER@HOST:REMOTE LOCAL");
-    eprintln("       pylon put [-p PORT] [--force] LOCAL USER@HOST:REMOTE");
-    eprintln("       pylon sftp [-p PORT] USER@HOST[:DIR]   browse, move and copy files (help inside lists the commands)");
-    eprintln("       pylon get/put --pylond DIR [--resume] ...   over the Pylon protocol, resumable");
-    eprintln("       pylon --pylond DIR [-N -L/-D/-R ...] USER@HOST   a terminal or forwards over the");
-    eprintln("                       Pylon protocol (experimental; with -J, HOST as an IP address)");
-    eprintln("                       DIR holds pylond-x86_64, pylond-aarch64 and the signed release");
-    eprintln("                       (pylond.release, pylond.proof), checked before pylond is pushed;");
-    eprintln("                       for a local build: --pylond-roots ROOTS or --pylond-unverified");
-    eprintln("                       --attach: pick up a session pylond keeps unattended;");
-    eprintln("                       --session ID: pick up that one (the ID pylon names when a link is gone)");
-    eprintln("       pylon pylond-check DIR [PROOF]          check DIR's release (PROOF: a newer log proof)");
-    eprintln("       any of these with -J USER@JUMP[:PORT] to go through a jump host");
-    eprintln("       pylon authorize [-p PORT] [--ca] USER@HOST [KEY-LINE...|-]");
-    eprintln("                       from a device that can log in: add keys to HOST's authorized_keys");
-    eprintln("                       (only appending), and fix what makes sshd ignore them; no KEY-LINE:");
-    eprintln("                       the agent's keys; --ca: trust certificates a CA signs for USER");
-    eprintln("       pylon share [-p PORT] HOST              HOST's pin as a QR code, for another device to scan");
-    eprintln("       pylon pin [-p PORT] HOST FINGERPRINT   (replaces any key pinned for HOST)");
-    eprintln("                       FINGERPRINT: SHA256:..., ssh-keygen -lf lines, or - to paste them");
-    eprintln("       pylon pin [-p PORT] 'pylon-hostkey/1 HOST[:PORT] SHA256:...'   a scanned QR payload");
-    eprintln("       pylon sshfp HOST                        HOST's SSHFP records, DNSSEC-validated");
-    eprintln("       pylon history [HOST]                    what happened to pins");
-    eprintln("       pylon pins                              every pinned key");
-    eprintln("       pylon ca [PATTERN 'ALG BASE64']         trust a host CA for PATTERN (host, *.domain, *)");
+    _ = eprint_all(usage_lines(), 0);
     return 2;
+}
+
+Bool eprint_all(List(Str) ls, Int i) {
+    if (i >= ls.len()) { return true; }
+    eprintln(ls[i]);
+    return eprint_all(ls, i + 1);
 }
 
 // The inner end of a jump pipe, as a connection to the target.
@@ -119,11 +166,31 @@ Conn piped(Int fd) {
 
 @requires(network, declassify, clock(readonly))
 Conn dial(Str host, Int port) {
+    Int t0 = clock.monotonic_ns();
     Int fd = resid_tcp_connect(host, port);
     Conn c = conn_new(fd);
-    if (fd < 0) { return conn_err(c, "cannot connect to " + host + ":" + f"{port}"); }
+    if (fd < 0) { return conn_err(c, "cannot connect to " + host + " port " + f"{port}" + ": " + why_no_connect(host, port, (clock.monotonic_ns() - t0) / 1000000)); }
     _ = resid_tcp_deadline(fd, 30000);
     return c;
+}
+
+// Why a connect failed. The runtime's connect says only that it failed
+// (it keeps the socket error to itself), so: a name that did not resolve
+// is told apart by looking it up again with the runtime's own resolver
+// (the lookup the connect made, with its reasons); for an address that
+// was reached for, the time it took tells a refusal or an unreachable
+// network (answered at once) from silence (the runtime gives up on an
+// address after 5 s, on all of them after 30 s). An address literal is
+// not looked up.
+@requires(network)
+Str why_no_connect(Str host, Int port, Int ms) {
+    List(Int) r = if (ip_literal(host).len() > 0) { [0] } else { resid_tcp_resolve(host) };
+    Int st = if (r.len() > 0) { r[0] } else { 3 };
+    if (st == 1) { return "not a host name or address"; }
+    if (st == 2) { return "no such host (DNS has no address for " + host + ")"; }
+    if (st == 3) { return "the name could not be looked up (no DNS server answered; is the network up?)"; }
+    if (ms >= 4500) { return "no answer within " + f"{(ms + 500) / 1000}" + " s (the host is down, or a firewall drops the connection)"; }
+    return "the connection was refused, or the host is unreachable (nothing listens on port " + f"{port}" + " there, or there is no route to it)";
 }
 
 @requires(network, filesystem, environment, declassify, clock(readonly))
@@ -200,10 +267,17 @@ Int cmd_run(Opts o, Int via) {
     if (o.no_cmd && o.fwds.len() == 0) { eprintln("pylon: -N needs at least one -L, -D or -R"); return 2; }
     Bool app = has_flag(o.pflags, "app");
     if (app && !interactive && !o.no_cmd) { eprintln("pylon: --app runs a shell, not a COMMAND"); return 2; }
-    if (interactive && !app && !has_flag(o.pflags, "sessions") && !resid_term_is_tty(0)) { eprintln("pylon: an interactive shell needs a terminal; give a COMMAND to run instead"); return 2; }
+    // -t: COMMAND on a pseudo-terminal; -T: the shell without one, so it
+    // needs no terminal here (its input may be a pipe).
+    Bool tty = has_flag(o.pflags, "tty");
+    Bool notty = has_flag(o.pflags, "notty");
+    if (tty && notty) { eprintln("pylon: give -t or -T, not both"); return 2; }
+    if ((tty && !(!interactive && !o.no_cmd)) || (notty && !interactive)) { eprintln("pylon: -t runs a COMMAND on a pseudo-terminal, -T the shell without one"); return 2; }
+    if ((tty || notty) && (app || str_len(o.pylond) > 0)) { eprintln("pylon: -t and -T are for SSH sessions on this terminal (not --app or --pylond)"); return 2; }
+    if (interactive && !notty && !app && !has_flag(o.pflags, "sessions") && !resid_term_is_tty(0)) { eprintln("pylon: an interactive shell needs a terminal; give a COMMAND to run instead (or -T for a shell without one)"); return 2; }
     List(Str) uh = str_split(o.rest[0], "@");
     HostRest hr = split_host(if (uh.len() == 2) { uh[1] } else { "" });
-    if (uh.len() != 2 || str_len(uh[0]) == 0 || str_len(hr.host) == 0 || str_len(hr.rest) > 0) { eprintln("pylon: give the user as USER@HOST (an IPv6 address may be in brackets)"); return 2; }
+    if (uh.len() != 2 || str_len(uh[0]) == 0 || str_len(hr.host) == 0 || str_len(hr.rest) > 0) { eprintln("pylon: give the user as USER@HOST, -l USER, or User in ~/.ssh/config (an IPv6 address may be in brackets)"); return 2; }
     Str user = uh[0];
     Str host = hr.host;
     Str command = if (interactive) { "" } else { str_join(o.rest[1..o.rest.len()], " ") };
@@ -211,11 +285,14 @@ Int cmd_run(Opts o, Int via) {
     if (!a.ok) { return login_failed(a, o); }
     if (str_len(o.pylond) > 0 && !o.no_cmd && !interactive) { _ = disconnect(a.c, "done"); eprintln("pylon: --pylond runs a terminal or -N forwards, not a COMMAND"); return 2; }
     if (str_len(o.pylond) > 0) { return run_pylon(a.c, host, fs, o.pylond, interactive, !o.no_obfuscate, o.pflags, via < 0); }
-    if (o.no_cmd) { return run_forwards(a.c, fs); }
+    if (o.no_cmd) { return run_forwards(a.c, fs, host, app); }
     Chan ch = open_session(a.c);
     if (str_len(ch.err) > 0) { eprintln("pylon: " + ch.err); return 1; }
-    Chan done = if (interactive) { run_shell(ch, if (app) { "xterm-256color" } else { environment.get("TERM") }, !o.no_obfuscate, app) } else { pump(printing(exec(ch, command))) };
-    if (str_len(done.err) > 0) { eprintln("pylon: " + done.err); return 1; }
+    Str term = if (app) { "xterm-256color" } else { environment.get("TERM") };
+    Chan done = if (interactive && notty) { run_plain(ch, !o.no_obfuscate) }
+        else { if (interactive) { run_shell(ch, term, !o.no_obfuscate, app) }
+        else { if (tty) { run_pty_command(ch, term, command, !o.no_obfuscate) } else { pump(printing(exec(ch, command))) } } };
+    if (str_len(done.err) > 0) { return session_failed(done.err, host, app, interactive || tty); }
     _ = disconnect(done.c, "done");
     return if (done.status >= 0 && done.status < 256) { done.status } else { 255 };
 }
@@ -252,9 +329,16 @@ Authed login(Str user, Str host, Opts o, Int via) {
     Conn c0 = if (via >= 0) { piped(via) } else { dial(host, o.port) };
     if (!conn_ok(c0)) { return Authed {.c = c0, .ok = false, .why = c0.err, .refused = false}; }
     // Test hooks: rekey sooner than SPEC 5's limits (never later).
-    Conn c = rekey_limits(c0, env_int("PYLON_TEST_SSH_REKEY_BYTES"), env_int("PYLON_TEST_SSH_REKEY_PACKETS"), env_int("PYLON_TEST_SSH_REKEY_SECS"));
-    Handshake h = handshake(c, Trust {.pinned = pinned, .probe = false, .cas = cas_for(host), .name = host, .now = clock.now_sec(), .dns = dv}, o.no_strict);
+    // Test hooks: rekey sooner than SPEC 5's limits (never later), and
+    // keepalives sooner than every 15 s.
+    Conn c = keepalive_every(rekey_limits(c0, env_int("PYLON_TEST_SSH_REKEY_BYTES"), env_int("PYLON_TEST_SSH_REKEY_PACKETS"), env_int("PYLON_TEST_SSH_REKEY_SECS")), env_int("PYLON_TEST_KEEPALIVE_SECS"));
     Str token = host_token(host, o.port);
+    // A host that negotiated post-quantum key exchange before (its own
+    // record: a jump host has one of its own), or --require-pq, is offered
+    // only the hybrid, and refused without it.
+    Str pqrec = pq_record_of(token);
+    Str pq = if (str_len(pqrec) > 0) { pq_why(host, o.port, pqrec) } else { if (has_flag(o.pflags, "require-pq")) { "--require-pq refuses classical key exchange for this connection." } else { "" } };
+    Handshake h = handshake(c, Trust {.pinned = pinned, .probe = false, .cas = cas_for(host), .name = host, .now = clock.now_sec(), .dns = dv, .pq = pq}, o.no_strict);
     if (!conn_ok(h.c)) {
         _ = resid_tcp_close(c.fd);
         Bool changed = str_contains(h.c.err, "HOST KEY HAS CHANGED");
@@ -267,6 +351,9 @@ Authed login(Str user, Str host, Opts o, Int via) {
     // Accepted through SSHFP: pin it, so that later changes follow 6.2.
     List(Int) plain = plain_key_blob(h.c.host_blob);
     Bool by_dns = pinned.len() == 0 && sshfp_match(dv, plain) == "match";
+    // The host is verified: a post-quantum exchange with it is recorded, so
+    // that it is required from now on.
+    _ = if (conn_pq(h.c) && str_len(pqrec) == 0) { pq_require(token, "login") } else { true };
     _ = if (by_dns) { pin(token, plain, "sshfp") && history("sshfp", token, fingerprint(plain), "DNSSEC-validated in " + name_text(dv.zone)) } else { true };
     _ = if (by_dns) { eprintln_true("pylon: " + host + " was not pinned; its key " + fingerprint(plain) + " matches its DNSSEC-validated SSHFP record (zone " + name_text(dv.zone) + "), so Pylon pinned it.") } else { true };
     Authed a = authenticate(h.c, agent, user, ids, host, o.port);
@@ -283,6 +370,47 @@ Bool eprintln_true(Str s) { eprintln(s); return true; }
 Int env_int(Str name) {
     Str v = environment.get(name);
     return if (str_is_int(v)) { str_parse_int(v) } else { 0 };
+}
+
+// Why a host's record requires the post-quantum hybrid, and the fix.
+Str pq_why(Str host, Int port, Str rec) {
+    Str since = pq_since(rec);
+    Str p = if (port != 22) { " -p " + f"{port}" } else { "" };
+    return "Pylon recorded" + (if (str_len(since) > 0) { " on " + since } else { "" }) + " that " + host + " uses post-quantum key exchange, and requires it\n"
+        + "from then on: traffic under a classical exchange can be recorded now and read once\n"
+        + "quantum computers break X25519, and a host that loses ML-KEM unannounced deserves a\n"
+        + "look. If its configuration changed on purpose (an older OpenSSH, KexAlgorithms),\n"
+        + "allow classical key exchange for it with:\n"
+        + "  pylon pq" + p + " " + host + " allow-classical";
+}
+
+// pylon pq [-p PORT] HOST [require|allow-classical|show]: the host's
+// post-quantum record (core/known.resid). require: refuse classical key
+// exchange with it from now on; allow-classical: remove the record (a
+// login that negotiates the hybrid records it again); show (the default).
+@requires(filesystem, environment, clock(readonly))
+Int cmd_pq(Opts o) {
+    if (o.rest.len() < 1 || o.rest.len() > 2) { return usage(); }
+    Str host = split_host(o.rest[0]).host;
+    if (!host_ok(host)) { eprintln("pylon: not a host name or address: " + display_text(bytes_of(o.rest[0]))); return 2; }
+    Str token = host_token(host, o.port);
+    Str what = if (o.rest.len() == 2) { o.rest[1] } else { "show" };
+    if (what == "require") {
+        if (!pq_require(token, "principal")) { eprintln("pylon: cannot write " + pylon_home() + "/pq_hosts"); return 1; }
+        println(token + ": post-quantum key exchange required (a classical one is refused)");
+        return 0;
+    }
+    if (what == "allow-classical") {
+        if (!pq_allow_classical(token)) { eprintln("pylon: cannot rewrite " + pylon_home() + "/pq_hosts"); return 1; }
+        println(token + ": classical key exchange allowed (a login that negotiates post-quantum key exchange requires it again)");
+        return 0;
+    }
+    if (what != "show") { return usage(); }
+    Str rec = pq_record_of(token);
+    Str since = pq_since(rec);
+    println(if (str_len(rec) > 0) { token + ": post-quantum key exchange required" + (if (str_len(since) > 0) { " (since " + since + ")" } else { "" }) }
+        else { token + ": no record; classical key exchange is accepted until a login negotiates post-quantum key exchange" });
+    return 0;
 }
 
 // SPEC 5's exception for a server without strict key exchange, shown
@@ -545,7 +673,7 @@ type Up = { Link l; Rk rk; Int rebind; Int code; };
 Up pylon_up(Conn c, Str host, Str path, List(Str) pflags, Bool direct) {
     List(Secret(UInt(8))) e = [];
     Link none = link_new(false, -1, [], 0, SessionKeys {.ok = false, .tx = e, .rx = e, .my_idx = 0, .their_idx = 0}, 0);
-    Rk none_rk = rk_new(boot_finish(boot_client_new(), []), static_new(), 0);
+    Rk none_rk = rk_new(boot_finish(boot_client_new(), [], [], []), static_new(), 0, 0);
     // The link goes where the verified SSH connection went: the address
     // (IPv6 or IPv4) the host name or literal reached. Through a jump host
     // that connection ends at the local pipe, so the host must then be an
@@ -571,16 +699,24 @@ Up pylon_up(Conn c, Str host, Str path, List(Str) pflags, Bool direct) {
     if (!pylond_vetted(if (dir) { path } else { dir_of(path) }, if (dir) { ar.arch } else { "" }, hash, pflags)) { _ = disconnect(ar.c, "done"); return Up {.l = none, .rk = none_rk, .rebind = 0, .code = 1}; }
     Pushed p = push_pylond(ar.c, bin, hash);
     if (str_len(p.err) > 0) { eprintln("pylon: " + p.err); return Up {.l = none, .rk = none_rk, .rebind = 0, .code = 1}; }
-    Started st = start_pylond_b(p.c, hash, 600, has_flag(pflags, "ephemeral"), has_flag(pflags, "allow-unconfined"), environment.get("PYLON_TEST_BUSY") == "1");
+    // Test hooks: the test sshd's host key files (its keys are not
+    // /etc/ssh's) and a lifetime shorter than 12 hours.
+    Str thk = environment.get("PYLON_TEST_HOST_KEYS");
+    List(Str) hks = if (str_len(thk) > 0) { str_split(thk, ":") } else { [] };
+    Started st = start_pylond_b(p.c, hash, 600, has_flag(pflags, "ephemeral"), has_flag(pflags, "allow-unconfined"), environment.get("PYLON_TEST_BUSY") == "1",
+        hks, if (lifetime_secs() < 43200) { lifetime_secs() } else { 0 });
     if (str_len(st.err) > 0) { eprintln("pylon: " + st.err); return Up {.l = none, .rk = none_rk, .rebind = 0, .code = 1}; }
     _ = disconnect(st.c, "pylond started");
     Int udp = resid_udp_open();
-    SessionKeys k = connect_udp(udp, addr, st.b.port, st.b, st.bc.c, 5);
-    if (!k.ok) { eprintln("pylon: no handshake with pylond on UDP port " + f"{st.b.port}"); return Up {.l = none, .rk = none_rk, .rebind = 0, .code = 1}; }
+    Connected cn = connect_udp(udp, addr, st.b.port, st.b, st.bc.c, 5);
+    if (!cn.k.ok) { eprintln("pylon: no handshake with pylond on UDP port " + f"{st.b.port}"); return Up {.l = none, .rk = none_rk, .rebind = 0, .code = 1}; }
     Str rb = environment.get("PYLON_TEST_REBIND_AFTER");
     Str rks = environment.get("PYLON_TEST_REKEY_SECS");
-    Rk rk = rk_new(st.b, st.bc.c, if (str_is_int(rks) && str_parse_int(rks) > 0) { str_parse_int(rks) * 1000000000 } else { 120000000000 });
-    return Up {.l = link_new(false, udp, addr, st.b.port, k, clock.monotonic_ns()), .rk = rk, .rebind = if (str_is_int(rb)) { str_parse_int(rb) } else { 0 }, .code = -1};
+    Rk rk = rk_new(st.b, st.bc.c, if (str_is_int(rks) && str_parse_int(rks) > 0) { str_parse_int(rks) * 1000000000 } else { 120000000000 }, cn.ctr);
+    // pylond takes the keys once a packet comes under them: a PING at once.
+    Int now = clock.monotonic_ns();
+    Link l0 = send_frame(link_new(false, udp, addr, st.b.port, cn.k, now), [6], now);
+    return Up {.l = l0, .rk = rk, .rebind = if (str_is_int(rb)) { str_parse_int(rb) } else { 0 }, .code = -1};
 }
 
 // Whether the pylond with `hash` (the `arch` build, "" for any) may be
@@ -709,13 +845,26 @@ List(Fwd) parse_fwds(List(Str) specs, Int i, List(Fwd) acc) {
 }
 
 @requires(network, declassify, clock(readonly))
-Int run_forwards(Conn c, List(Fwd) fs) {
+Int run_forwards(Conn c, List(Fwd) fs, Str host, Bool app) {
     Mux m = mux_new(c, fs);
     if (str_len(m.err) > 0) { eprintln("pylon: " + m.err); return 1; }
     _ = announce(fs, 0);
     Mux done = serve(m, 0);
-    eprintln("pylon: " + done.err);
-    return 1;
+    return session_failed(done.err, host, app, false);
+}
+
+// A session that ended with the connection's error. A link that stopped
+// answering keepalives (transport.resid) exits 255, as OpenSSH does for a
+// lost connection, naming the host; in app mode it is also frame 6 with
+// state 2 (gone) and the note, on which the app offers to reconnect.
+// Other errors exit 1.
+Int session_failed(Str err, Str host, Bool app, Bool raw) {
+    if (!link_dead(err)) { eprintln("pylon: " + err); return 1; }
+    Str note = "no answer from " + host + str_slice(err, str_len("no answer from the server"), str_len(err));
+    _ = if (app) { print_bytes(app_frame(6, [2].concat(bytes_of(note)))) } else { true };
+    // After a full-screen program the cursor may be anywhere on the line.
+    eprintln((if (raw && !app) { "\r\n" } else { "" }) + "pylon: " + note);
+    return 255;
 }
 
 Bool announce(List(Fwd) fs, Int i) {
@@ -741,6 +890,33 @@ Chan run_shell(Chan ch, Str term0, Bool obfuscate, Bool app) {
     Chan done = interact(if (app) { capturing(s) } else { printing(s) }, cols, rows, false, keys_new(obfuscate), App {.on = app, .buf = []});
     _ = if (app) { false } else { resid_term_restore() };
     return done;
+}
+
+// COMMAND on a pseudo-terminal (-t). The local terminal is in raw mode
+// while it runs when standard input is one; without one (input from a
+// pipe) the pseudo-terminal is still allocated, as `ssh -tt` does.
+@requires(network, declassify, terminal, clock(readonly))
+Chan run_pty_command(Chan ch, Str term0, Str command, Bool obfuscate) {
+    Str term = if (str_len(term0) > 0 && str_len(term0) < 64) { term0 } else { "xterm-256color" };
+    Bool local = resid_term_is_tty(0);
+    Int cols = if (local) { resid_term_cols() } else { 80 };
+    Int rows = if (local) { resid_term_rows() } else { 24 };
+    Chan s = pty_exec(ch, term, cols, rows, command);
+    if (!chan_ok(s)) { return s; }
+    _ = if (local) { resid_term_raw() } else { false };
+    Chan done = interact(printing(s), cols, rows, false, keys_new(obfuscate && local), app_off());
+    _ = if (local) { resid_term_restore() } else { false };
+    return done;
+}
+
+// The shell with no pseudo-terminal (-T): the local terminal is left as
+// it is (lines go out as typed and edited here).
+@requires(network, declassify, terminal, clock(readonly))
+Chan run_plain(Chan ch, Bool obfuscate) {
+    Chan s = plain_shell(ch);
+    if (!chan_ok(s)) { return s; }
+    Bool local = resid_term_is_tty(0);
+    return interact(printing(s), if (local) { resid_term_cols() } else { 80 }, if (local) { resid_term_rows() } else { 24 }, false, keys_new(obfuscate && local), app_off());
 }
 
 @requires(network, filesystem, environment, declassify, terminal, clock)
@@ -798,9 +974,14 @@ Int via_jump(Str verb, Opts o) {
 @requires(args, network, filesystem, environment, declassify, terminal, clock)
 Int main() {
     Str verb = if (args.count() > 1) { args.get(1) } else { "" };
-    Bool sub = verb == "pylond-check" || verb == "pin" || verb == "authorize" || verb == "share" || verb == "get" || verb == "put" || verb == "sftp" || verb == "history" || verb == "ca" || verb == "pins" || verb == "sshfp";
-    Opts o = parse(if (sub) { 2 } else { 1 }, Opts {.port = 22, .no_strict = false, .no_obfuscate = false, .no_cmd = false, .force = false, .jump = "", .pylond = "", .pflags = [], .fwds = [], .rest = [], .err = ""});
-    if (str_len(o.err) > 0) { eprintln("pylon: " + o.err); return usage(); }
+    Bool sub = verb == "pylond-check" || verb == "pin" || verb == "authorize" || verb == "share" || verb == "get" || verb == "put" || verb == "sftp" || verb == "history" || verb == "ca" || verb == "pins" || verb == "sshfp" || verb == "pq";
+    Opts o0 = parse(if (sub) { 2 } else { 1 }, Opts {.port = 22, .no_strict = false, .no_obfuscate = false, .no_cmd = false, .force = false, .jump = "", .pylond = "", .pflags = [], .fwds = [], .rest = [], .err = ""});
+    if (has_flag(o0.pflags, "help")) { _ = print_raw(usage_lines(), 0); return 0; }
+    if (has_flag(o0.pflags, "version")) { println("pylon " + pylon_version()); return 0; }
+    if (str_len(o0.err) > 0) { eprintln("pylon: " + o0.err); return usage(); }
+    Opts o = resolve_targets(if (sub) { verb } else { "" }, o0);
+    if (str_len(o.err) > 0) { eprintln("pylon: " + o.err); return 2; }
+    if (verb == "pq") { return cmd_pq(o); }
     if (verb == "history") { return cmd_history(o); }
     if (verb == "ca") { return cmd_ca(o); }
     if (verb == "pylond-check") { return cmd_pylond_check(o); }
@@ -809,6 +990,82 @@ Int main() {
     if (verb == "share") { return cmd_share(o); }
     if (str_len(o.jump) > 0) { return via_jump(verb, o); }
     return dispatch(verb, o, -1);
+}
+
+// ~/.ssh/config (or -F FILE; -F none reads none) and -l USER applied to
+// the command's target (core/sshconfig.resid): an alias becomes its
+// HostName, the user is the one given in USER@HOST, else -l's, else the
+// file's, and the port and jump host come from the file only where the
+// command line gave none. A jump host named either way is resolved the
+// same way. Everything after this sees only the resolved names, so host
+// trust (pins, host CAs, SSHFP, the post-quantum record) is always that
+// of the HostName actually connected to, never of the alias: a pin made
+// for an alias would follow it to whatever address it names next.
+@requires(filesystem(readonly), environment)
+Opts resolve_targets(Str verb, Opts o) {
+    Str fl = flag_value(o.pflags, "F=");
+    Str lu = flag_value(o.pflags, "l=");
+    if (has_flag_prefix(o.pflags, "l=") && (str_len(lu) == 0 || str_contains(lu, "@") || str_contains(lu, ":"))) { return with_target(o, o.port, o.jump, o.rest, "-l takes a user name"); }
+    Str home = environment.get("HOME");
+    Str path = if (str_len(fl) > 0) { fl } else { home + "/.ssh/config" };
+    Bool read = fl != "none" && (str_len(fl) > 0 || str_len(home) > 0);
+    if (read && str_len(fl) > 0 && (!filesystem.exists(path) || filesystem.is_dir(path))) { return with_target(o, o.port, o.jump, o.rest, "cannot read " + fl); }
+    Str text = if (read && filesystem.exists(path) && !filesystem.is_dir(path)) { filesystem.read_all(path) } else { "" };
+    Int at = target_at(verb, o);
+    if (at < 0) { return o; }
+    Str spec = o.rest[at];
+    Int ai = str_index_of(spec, "@", 0);
+    Str user = if (ai >= 0) { str_slice(spec, 0, ai) } else { "" };
+    HostRest hr = split_host(if (ai >= 0) { str_slice(spec, ai + 1, str_len(spec)) } else { spec });
+    if (str_len(hr.host) == 0) { return o; }
+    SshHost cfg = if (str_len(text) > 0) { ssh_config_for(text, hr.host) } else { ssh_none() };
+    if (str_len(cfg.err) > 0) { return with_target(o, o.port, o.jump, o.rest, path + ": " + display_text(bytes_of(cfg.err))); }
+    Str host = if (str_len(cfg.hostname) > 0) { cfg.hostname } else { hr.host };
+    // Commands that log in take a user; pin, share and pq name a host only.
+    Bool takes_user = verb != "pin" && verb != "share" && verb != "pq";
+    Str u = if (!takes_user) { "" } else { if (str_len(user) > 0) { user } else { if (str_len(lu) > 0) { lu } else { cfg.user } } };
+    Str spec2 = (if (str_len(u) > 0) { u + "@" } else { "" }) + bracketed(host) + hr.rest;
+    Int port = if (has_flag(o.pflags, "port-given") || cfg.port == 0) { o.port } else { cfg.port };
+    Str jump0 = if (str_len(o.jump) > 0 || !takes_user) { o.jump } else { if (cfg.jump == "none") { "" } else { cfg.jump } };
+    JumpTo j = jump_resolved(jump0, text, path);
+    if (str_len(j.err) > 0) { return with_target(o, o.port, o.jump, o.rest, j.err); }
+    return with_target(o, port, j.spec, o.rest[0..at].concat([spec2]).concat(o.rest[at + 1..o.rest.len()]), "");
+}
+
+// Where the command's target is in its arguments, or -1 for a command
+// without one (and for pin given a QR payload, which names its host).
+Int target_at(Str verb, Opts o) {
+    if (o.rest.len() == 0) { return -1; }
+    if (verb == "" || verb == "get" || verb == "sftp" || verb == "authorize" || verb == "share" || verb == "pq") { return 0; }
+    if (verb == "put") { return if (o.rest.len() > 1) { 1 } else { -1 }; }
+    if (verb == "pin") { return if (o.rest.len() > 1) { 0 } else { -1 }; }
+    return -1;
+}
+
+Str bracketed(Str host) { return if (str_contains(host, ":")) { "[" + host + "]" } else { host }; }
+
+Bool has_flag_prefix(List(Str) fs, Str p) {
+    if (fs.len() == 0) { return false; }
+    return str_starts_with(fs[0], p) || has_flag_prefix(fs[1..fs.len()], p);
+}
+
+// A jump host spec, [USER@]HOST[:PORT], with HOST resolved through the
+// file as the target is (its HostName, and its User and Port where the
+// spec gives none; its own ProxyJump is not followed: one hop only).
+type JumpTo = { Str spec; Str err; };
+
+JumpTo jump_resolved(Str spec, Str text, Str path) {
+    if (str_len(spec) == 0) { return JumpTo {.spec = "", .err = ""}; }
+    Int ai = str_index_of(spec, "@", 0);
+    Str user = if (ai >= 0) { str_slice(spec, 0, ai) } else { "" };
+    HostRest hr = split_host(if (ai >= 0) { str_slice(spec, ai + 1, str_len(spec)) } else { spec });
+    if (str_len(hr.host) == 0) { return JumpTo {.spec = spec, .err = ""}; }
+    SshHost cfg = if (str_len(text) > 0) { ssh_config_for(text, hr.host) } else { ssh_none() };
+    if (str_len(cfg.err) > 0) { return JumpTo {.spec = spec, .err = path + ": " + display_text(bytes_of(cfg.err))}; }
+    Str u = if (str_len(user) > 0) { user } else { cfg.user };
+    Str port = if (str_len(hr.rest) > 0) { hr.rest } else { if (cfg.port > 0) { ":" + f"{cfg.port}" } else { "" } };
+    Str host = if (str_len(cfg.hostname) > 0) { cfg.hostname } else { hr.host };
+    return JumpTo {.spec = (if (str_len(u) > 0) { u + "@" } else { "" }) + bracketed(host) + port, .err = ""};
 }
 
 // Whether pylond listed session `id`.

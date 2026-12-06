@@ -1,7 +1,7 @@
 // pylond: the Pylon protocol's server end (SPEC 8, 9, 10). EXPERIMENTAL.
 //
 //   pylond serve --run DIR --build SHA256 [--idle SECONDS] [--keep SECONDS] [--ephemeral]
-//                [--allow-unconfined]
+//                [--allow-unconfined] [--host-key FILE]... [--lifetime SECONDS]
 //
 // Started by `pylon` over a verified SSH channel, as the principal. It
 // reads the bootstrap hello on standard input and writes the bootstrap
@@ -17,9 +17,18 @@
 // from any device always takes a fresh login, and with it a fresh
 // signature (SPEC 10.4).
 //
+// The bootstrap names the SSH host key the client verified (SPEC 9.7):
+// pylond serves it only when that key is one of this host's own
+// (/etc/ssh/ssh_host_*_key.pub, read before it confines itself; --host-key
+// FILE names others, for the test suite's sshd), so a bootstrap relayed
+// from another server is refused.
+//
 // The daemon answers only handshakes that carry a valid mac1 (keyed by
-// one of its clients' bootstrap secrets) and a timestamp newer than that
-// client's last one; every other datagram is dropped without a reply.
+// one of its clients' bootstrap secrets) and a stamp counter above that
+// client's last one; every other datagram is dropped without a reply. A
+// client's connection lasts 12 hours from its bootstrap (SPEC 10.4); then
+// pylond says so (BYE) and drops it, its terminals detached and running,
+// for a fresh login to pick up (--lifetime shortens it, for tests).
 //
 // Terminals: a SHELL request starts the principal's login shell ($SHELL
 // -l, TERM=xterm-256color) on a new pseudo-terminal; ATTACH joins a kept
@@ -95,18 +104,22 @@ Str xfer_path(Str dir, Str addr, Args a) { return daemon_socket(dir, "xfer", dae
 
 // The build's hash (its first 16 hex digits) and the choices: e
 // ephemeral, u unconfined, b always busy (a test hook), idle and keep.
+// Host key files given (tests) and a shortened lifetime name a daemon too.
 Str daemon_tag(Args a) {
     return a.build + "-" + (if (a.ephemeral) { "e" } else { "" }) + (if (a.unconfined) { "u" } else { "" }) + (if (a.busy) { "b" } else { "" })
-        + "i" + f"{a.idle}" + "k" + f"{a.keep}";
+        + "i" + f"{a.idle}" + "k" + f"{a.keep}"
+        + (if (a.hkeys.len() > 0) { "h" + hex_encode(sha256_bytes(bytes_of(str_join(a.hkeys, "\n")))[0..8]) } else { "" })
+        + (if (a.life > 0) { "l" + f"{a.life}" } else { "" });
 }
 
 Int peer_ns() { return 900000000000; }          // 15 minutes
+Int lifetime_ns() { return 43200000000000; }    // 12 hours
 Int ephemeral_ns() { return 60000000000; }
 
-// A client: its bootstrap, mac1 key, link once it shook hands, last
-// handshake timestamp, an id for the terminals it holds, and the loopback
+// A client: its bootstrap, mac1 key, link once it shook hands, the last
+// handshake stamp counter it took, an id for the terminals it holds, and the loopback
 // ports it asked pylond to listen on ([port, listening socket]).
-type Peer = { Int id; Boot b; List(Int) mk; Bool linked; Link l; List(Int) stamp; Int born; List(List(Int)) lsn; };
+type Peer = { Int id; Boot b; List(Int) mk; Bool linked; Link l; Int ctr; Int born; List(List(Int)) lsn; };
 
 // A terminal: id, the client and stream it is attached to (-1 when
 // detached), the pseudo-terminal's master, the shell's pid, the screen as
@@ -122,59 +135,81 @@ type Tty = { Int id; Int peer; Int sid; Int fd; Int pid; Term t; Int seen; };
 type Xf = { Int peer; Int sid; Int op; Str path; Int stage; List(UInt(8)) out; Int sent; Int have; Int start; Int size; List(Int) hash; Int wrote; Str err; };
 
 // Load (SPEC 9.4): the cookie secret and the one before it (replaced
-// every two minutes), and how many handshakes were answered in the
-// current one-second window. Past 8 a second (or always, with the test
-// hook) an init must carry a valid mac2 or gets a cookie instead.
-type Ck = { List(Int) cur; List(Int) prev; Int rotated; Int win; Int count; Bool always; };
+// every two minutes), and how many handshakes were taken up in the
+// current one-second window, in all and from each source address (srcs:
+// the address's bytes, then its count). From one address past 4 a second,
+// or past 32 in all, or from more than 64 addresses (or always, with the
+// test hook), an init must carry a valid mac2 for its source or gets a
+// cookie instead: one busy source no longer pushes every client into
+// cookies (REVIEW PR-5).
+type Ck = { List(Int) cur; List(Int) prev; Int rotated; Int win; Int count; Bool always; List(List(Int)) srcs; };
 
 @requires(declassify)
-Ck ck_new(Bool always, Int now) { return Ck {.cur = random_bytes(32), .prev = random_bytes(32), .rotated = now, .win = now, .count = 0, .always = always}; }
+Ck ck_new(Bool always, Int now) { return Ck {.cur = random_bytes(32), .prev = random_bytes(32), .rotated = now, .win = now, .count = 0, .always = always, .srcs = []}; }
 
 @requires(declassify)
 Ck ck_tick(Ck c, Int now) {
     Bool rot = now - c.rotated > 120000000000;
     Bool fresh = now - c.win > 1000000000;
     return Ck {.cur = if (rot) { random_bytes(32) } else { c.cur }, .prev = if (rot) { c.cur } else { c.prev }, .rotated = if (rot) { now } else { c.rotated },
-        .win = if (fresh) { now } else { c.win }, .count = if (fresh) { 0 } else { c.count }, .always = c.always};
+        .win = if (fresh) { now } else { c.win }, .count = if (fresh) { 0 } else { c.count }, .always = c.always, .srcs = if (fresh) { [] } else { c.srcs }};
 }
 
-Ck ck_count(Ck c) { return Ck {.cur = c.cur, .prev = c.prev, .rotated = c.rotated, .win = c.win, .count = c.count + 1, .always = c.always}; }
+// The count for an address, and the counts with one more for it.
+Int src_count(List(List(Int)) ss, List(Int) a, Int i) {
+    if (i >= ss.len()) { return 0; }
+    if (ss[i].len() == a.len() + 1 && same_bytes(ss[i][0..a.len()], a)) { return ss[i][a.len()]; }
+    return src_count(ss, a, i + 1);
+}
+
+List(List(Int)) src_more(List(List(Int)) ss, List(Int) a, Int i) {
+    if (i >= ss.len()) { return ss.concat([a.concat([1])]); }
+    if (ss[i].len() == a.len() + 1 && same_bytes(ss[i][0..a.len()], a)) { return ss[0..i].concat([a.concat([ss[i][a.len()] + 1])]).concat(ss[i + 1..ss.len()]); }
+    return src_more(ss, a, i + 1);
+}
+
+Bool ck_loaded(Ck c, List(Int) addr) { return c.always || c.count >= 32 || c.srcs.len() >= 64 || src_count(c.srcs, addr, 0) >= 4; }
+
+Ck ck_count(Ck c, List(Int) addr) {
+    return Ck {.cur = c.cur, .prev = c.prev, .rotated = c.rotated, .win = c.win, .count = c.count + 1, .always = c.always,
+        .srcs = if (c.srcs.len() >= 64 && src_count(c.srcs, addr, 0) == 0) { c.srcs } else { src_more(c.srcs, addr, 0) }};
+}
 
 type Srv = { Static s; Int udp; Int port; Int ctl; List(Peer) peers; List(Tty) ttys; Int next_id; Int broker;
-    Int idle_ns; Int keep_ns; Bool ephemeral; Int last_client; Int xfer; List(Xf) xfs; Ck ck; };
+    Int idle_ns; Int keep_ns; Bool ephemeral; Int last_client; Int xfer; List(Xf) xfs; Ck ck; List(List(Int)) hks; Int life_ns; };
 
 Srv sv_peers(Srv v, List(Peer) ps) {
     return Srv {.s = v.s, .udp = v.udp, .port = v.port, .ctl = v.ctl, .peers = ps, .ttys = v.ttys, .next_id = v.next_id, .broker = v.broker,
-        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = v.xfer, .xfs = v.xfs, .ck = v.ck};
+        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = v.xfer, .xfs = v.xfs, .ck = v.ck, .hks = v.hks, .life_ns = v.life_ns};
 }
 
 Srv sv_ttys(Srv v, List(Tty) ts) {
     return Srv {.s = v.s, .udp = v.udp, .port = v.port, .ctl = v.ctl, .peers = v.peers, .ttys = ts, .next_id = v.next_id, .broker = v.broker,
-        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = v.xfer, .xfs = v.xfs, .ck = v.ck};
+        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = v.xfer, .xfs = v.xfs, .ck = v.ck, .hks = v.hks, .life_ns = v.life_ns};
 }
 
 Srv sv_next(Srv v, Int next_id) {
     return Srv {.s = v.s, .udp = v.udp, .port = v.port, .ctl = v.ctl, .peers = v.peers, .ttys = v.ttys, .next_id = next_id, .broker = v.broker,
-        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = v.xfer, .xfs = v.xfs, .ck = v.ck};
+        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = v.xfer, .xfs = v.xfs, .ck = v.ck, .hks = v.hks, .life_ns = v.life_ns};
 }
 
 Srv sv_xfs(Srv v, List(Xf) xs) {
     return Srv {.s = v.s, .udp = v.udp, .port = v.port, .ctl = v.ctl, .peers = v.peers, .ttys = v.ttys, .next_id = v.next_id, .broker = v.broker,
-        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = v.xfer, .xfs = xs, .ck = v.ck};
+        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = v.xfer, .xfs = xs, .ck = v.ck, .hks = v.hks, .life_ns = v.life_ns};
 }
 
 Srv sv_ck(Srv v, Ck c) {
     return Srv {.s = v.s, .udp = v.udp, .port = v.port, .ctl = v.ctl, .peers = v.peers, .ttys = v.ttys, .next_id = v.next_id, .broker = v.broker,
-        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = v.xfer, .xfs = v.xfs, .ck = c};
+        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = v.xfer, .xfs = v.xfs, .ck = c, .hks = v.hks, .life_ns = v.life_ns};
 }
 
 Srv sv_seen(Srv v, Int t) {
     return Srv {.s = v.s, .udp = v.udp, .port = v.port, .ctl = v.ctl, .peers = v.peers, .ttys = v.ttys, .next_id = v.next_id, .broker = v.broker,
-        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = t, .xfer = v.xfer, .xfs = v.xfs, .ck = v.ck};
+        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = t, .xfer = v.xfer, .xfs = v.xfs, .ck = v.ck, .hks = v.hks, .life_ns = v.life_ns};
 }
 
-Peer pr_link(Peer p, Link l) { return Peer {.id = p.id, .b = p.b, .mk = p.mk, .linked = p.linked, .l = l, .stamp = p.stamp, .born = p.born, .lsn = p.lsn}; }
-Peer pr_lsn(Peer p, List(List(Int)) lsn) { return Peer {.id = p.id, .b = p.b, .mk = p.mk, .linked = p.linked, .l = p.l, .stamp = p.stamp, .born = p.born, .lsn = lsn}; }
+Peer pr_link(Peer p, Link l) { return Peer {.id = p.id, .b = p.b, .mk = p.mk, .linked = p.linked, .l = l, .ctr = p.ctr, .born = p.born, .lsn = p.lsn}; }
+Peer pr_lsn(Peer p, List(List(Int)) lsn) { return Peer {.id = p.id, .b = p.b, .mk = p.mk, .linked = p.linked, .l = p.l, .ctr = p.ctr, .born = p.born, .lsn = lsn}; }
 
 Tty ty_attach(Tty t, Int peer, Int sid, Int now) { return Tty {.id = t.id, .peer = peer, .sid = sid, .fd = t.fd, .pid = t.pid, .t = t.t, .seen = now}; }
 Tty ty_term(Tty t, Term m) { return Tty {.id = t.id, .peer = t.peer, .sid = t.sid, .fd = t.fd, .pid = t.pid, .t = m, .seen = t.seen}; }
@@ -200,14 +235,6 @@ Int tty_of(List(Tty) ts, Int peer, Int sid, Int i) {
 List(Peer) put_peer(List(Peer) ps, Int i, Peer p) { return ps[0..i].concat([p]).concat(ps[i + 1..ps.len()]); }
 List(Tty) put_tty(List(Tty) ts, Int i, Tty t) { return ts[0..i].concat([t]).concat(ts[i + 1..ts.len()]); }
 
-// Is stamp a newer than b (big-endian, same length)?
-Bool newer(List(Int) a, List(Int) b, Int i) {
-    if (b.len() == 0) { return true; }
-    if (i >= a.len()) { return false; }
-    if (a[i] != b[i]) { return a[i] > b[i]; }
-    return newer(a, b, i + 1);
-}
-
 // ============================================================================
 // Clients joining: bootstrap over the control socket, handshakes over UDP
 // ============================================================================
@@ -216,20 +243,23 @@ Bool newer(List(Int) a, List(Int) b, Int i) {
 Srv add_peer(Srv v, Boot b, Int now) {
     List(Secret(UInt(8))) none = [];
     SessionKeys k0 = SessionKeys {.ok = false, .tx = none, .rx = none, .my_idx = -1, .their_idx = 0};
-    Peer p = Peer {.id = v.next_id, .b = b, .mk = mac1_key(b.s_pub, b.psk), .linked = false, .l = link_new(true, v.udp, [0, 0, 0, 0], 0, k0, now), .stamp = [], .born = now, .lsn = []};
+    Peer p = Peer {.id = v.next_id, .b = b, .mk = mac1_key(b.s_pub, b.psk), .linked = false, .l = link_new(true, v.udp, [0, 0, 0, 0], 0, k0, now), .ctr = 0, .born = now, .lsn = []};
     return sv_next(sv_peers(v, v.peers.concat([p])), v.next_id + 1);
 }
 
-// The control socket: a hello from a later `pylond serve` of the same user.
+// The control socket: a hello from a later `pylond serve` of the same
+// user. A refusal goes back in its place (the client shows why).
 @requires(network, declassify)
 Srv control(Srv v, Bool ready, Int now) {
     if (!ready) { return v; }
     Int c = resid_unix_accept_now(v.ctl);
     if (c < 0) { return v; }
     _ = resid_unix_deadline(c, 3000);
-    List(Int) hello = recv_n(c, boot_hello_len(), []);
-    BootS served = boot_serve(hello, v.s, v.port);
-    _ = if (served.boot.ok) { resid_unix_send(c, served.reply) } else { false };
+    List(Int) head = recv_n(c, boot_hello_head(), []);
+    Int n = boot_hello_len_of(head);
+    List(Int) hello = if (n > 0) { recv_n(c, n, head) } else { head };
+    BootS served = boot_serve(hello, v.s, v.port, v.hks);
+    _ = resid_unix_send(c, served.reply);
     _ = resid_unix_close(c);
     return if (served.boot.ok) { add_peer(v, served.boot, now) } else { v };
 }
@@ -243,8 +273,10 @@ List(Int) recv_n(Int fd, Int n, List(Int) acc) {
 }
 
 // A handshake initiation: answered for the client whose mac1 key it
-// carries, when its timestamp is newer than that client's last; that
-// client's link then uses the new keys (its streams carry on).
+// carries, when its stamp counter is above that client's last. The keys
+// are offered to the link (link_offer) and become current with the
+// client's first packet under them; the response goes to the init's
+// source, but the link moves only by a path challenge (core/link.resid).
 @requires(network, declassify)
 Srv handshake(Srv v, List(Int) d, Int now) {
     List(Int) pkt = dg_body(d);
@@ -252,21 +284,39 @@ Srv handshake(Srv v, List(Int) d, Int now) {
     Int i = mac1_peer(v.peers, pkt, 0);
     if (i < 0) { return v; }
     Peer p = v.peers[i];
+    // An expired client gets nothing more (links() drops it).
+    if (now - p.born > v.life_ns) { return v; }
     // Under load: no asymmetric work without a cookie for this source.
     Ck c = ck_tick(v.ck, now);
     List(Int) src = dg_src(d);
-    Bool load = c.always || c.count >= 8;
     Bool ok2 = mac2_ok(cookie_of(c.cur, src), pkt) || mac2_ok(cookie_of(c.prev, src), pkt);
-    if (load && !ok2) {
+    if (ck_loaded(c, dg_addr(d)) && !ok2) {
         _ = resid_udp_send_to(v.udp, dg_addr(d), dg_port(d), cookie_reply(cookie_key(p.b.s_pub, p.b.psk), pkt, cookie_of(c.cur, src)));
         return sv_ck(v, c);
     }
-    Answered a = hs_respond(p.b, v.s, pkt);
-    if (!a.keys.ok || !newer(a.stamp, p.stamp, 0)) { return sv_ck(v, ck_count(c)); }
-    Int port = dg_port(d);
-    _ = resid_udp_send_to(v.udp, dg_addr(d), port, a.resp);
-    Peer p2 = Peer {.id = p.id, .b = p.b, .mk = p.mk, .linked = true, .l = link_rekeyed(p.l, dg_addr(d), port, a.keys, now), .stamp = a.stamp, .born = p.born, .lsn = p.lsn};
-    return sv_ck(sv_seen(sv_peers(v, put_peer(v.peers, i, p2)), now), ck_count(c));
+    // Two X25519 open the stamp; a counter not above the last one taken
+    // (a replay) costs no more than that (REVIEW PR-5).
+    HsOpened o = hs_open(p.b, v.s, pkt);
+    Int ctr = stamp_counter(o.stamp);
+    if (!o.ok || ctr <= p.ctr) { return sv_ck(v, ck_count(c, dg_addr(d))); }
+    Answered a = hs_answer(p.b, o, free_index(v.peers, 0));
+    if (!a.keys.ok) { return sv_ck(v, ck_count(c, dg_addr(d))); }
+    _ = resid_udp_send_to(v.udp, dg_addr(d), dg_port(d), a.resp);
+    Peer p2 = Peer {.id = p.id, .b = p.b, .mk = p.mk, .linked = true, .l = link_offer(p.l, dg_addr(d), dg_port(d), a.keys, now), .ctr = ctr, .born = p.born, .lsn = p.lsn};
+    return sv_ck(sv_seen(sv_peers(v, put_peer(v.peers, i, p2)), now), ck_count(c, dg_addr(d)));
+}
+
+// A receiver index no link of the daemon answers to (REVIEW PR-9).
+@requires(declassify)
+Int free_index(List(Peer) ps, Int tries) {
+    Int idx = new_index();
+    if (tries >= 16 || !index_used(ps, idx, 0)) { return idx; }
+    return free_index(ps, tries + 1);
+}
+
+Bool index_used(List(Peer) ps, Int idx, Int i) {
+    if (i >= ps.len()) { return false; }
+    return link_indices(ps[i].l).contains(idx) || index_used(ps, idx, i + 1);
 }
 
 Int mac1_peer(List(Peer) ps, List(Int) pkt, Int i) {
@@ -355,7 +405,7 @@ Srv files(Srv v, Int pi, List(List(Int)) req, Int i, Int now) {
 Srv xfer_lost(Srv v) {
     _ = if (v.xfer >= 0) { resid_unix_close(v.xfer) } else { false };
     return Srv {.s = v.s, .udp = v.udp, .port = v.port, .ctl = v.ctl, .peers = v.peers, .ttys = v.ttys, .next_id = v.next_id, .broker = v.broker,
-        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = -1, .xfs = v.xfs, .ck = v.ck};
+        .idle_ns = v.idle_ns, .keep_ns = v.keep_ns, .ephemeral = v.ephemeral, .last_client = v.last_client, .xfer = -1, .xfs = v.xfs, .ck = v.ck, .hks = v.hks, .life_ns = v.life_ns};
 }
 
 // One request to the file helper and its answer; empty when the helper
@@ -789,16 +839,22 @@ Srv tty_io(Srv v, List(Int) ready, Int at, Int i, Int now) {
 // The loop
 // ============================================================================
 
-// Forwards, retransmission and keepalives for every linked client;
-// clients silent for 15 minutes dropped (their terminals detach).
+// Forwards, retransmission, keystroke shaping and keepalives for every
+// linked client; clients silent for 15 minutes dropped (their terminals
+// detach), and clients whose bootstrap is 12 hours old told so (BYE) and
+// dropped: a connection never outlives that without a fresh login, so
+// taking a key out of authorized_keys ends every connection it made
+// within 12 hours (SPEC 10.4, REVIEW PR-1).
 @requires(network, declassify)
 Srv links(Srv v, List(List(Int)) sfds, List(Int) ready, Int at, Int i, Int now) {
     if (i >= v.peers.len()) { return v; }
     Peer p = v.peers[i];
-    Bool gone = now - (if (p.linked) { p.l.last_rx } else { p.born }) > peer_ns();
+    Bool expired = now - p.born > v.life_ns;
+    Bool gone = expired || now - (if (p.linked) { p.l.last_rx } else { p.born }) > peer_ns();
+    _ = if (expired && p.linked) { send_bye(p.l, 1, now) } else { p.l };
     _ = if (gone) { close_lsn(p.lsn, 0) } else { true };
     if (gone) { return links(sv_peers(v, v.peers[0..i].concat(v.peers[i + 1..v.peers.len()])), sfds[0..i].concat(sfds[i + 1..sfds.len()]), ready, at + sfds[i].len(), i, now); }
-    Link l = if (p.linked) { keepalive(retransmit(read_streams(p.l, sfds[i], ready, at, 0, now), 0, now), now) } else { p.l };
+    Link l = if (p.linked) { keepalive(link_tick(retransmit(read_streams(p.l, sfds[i], ready, at, 0, now), 0, now), now), now) } else { p.l };
     return links(sv_peers(v, put_peer(v.peers, i, pr_link(p, l))), sfds, ready, at + sfds[i].len(), i + 1, now);
 }
 
@@ -829,7 +885,7 @@ Int serve_loop(Srv v0) {
     List(Int) tfds = tty_fds(v.ttys, 0, []);
     List(List(Int)) ls = all_lsn(v.peers, 0, []);
     List(Int) fds = [v.udp, v.ctl].concat(all_s).concat(tfds).concat(firsts(ls, 0, []));
-    List(Int) ready = resid_tcp_poll(fds, ones(fds.len(), []), 100);
+    List(Int) ready = resid_tcp_poll(fds, ones(fds.len(), []), wait_ms(v.peers, 0, now, 100));
     Srv a = datagrams(v, now, 64);
     Srv b = control(a, ready.len() > 1 && (ready[1] & 1) != 0, now);
     Srv c = on_events(b, 0, now);
@@ -840,6 +896,13 @@ Int serve_loop(Srv v0) {
     // Listening sockets are found again by fd: LISTEN may have moved one.
     Srv f = accepts(e, ls, ready, 2 + all_s.len() + tfds.len(), 0, now);
     return serve_loop(xfers(f, 0, now));
+}
+
+// How long the loop may sleep: until the nearest shaping tick (at most 100 ms).
+Int wait_ms(List(Peer) ps, Int i, Int now, Int best) {
+    if (i >= ps.len()) { return best; }
+    Int w = if (ps[i].linked) { link_wait_ms(ps[i].l, now) } else { 100 };
+    return wait_ms(ps, i + 1, now, if (w < best) { w } else { best });
 }
 
 List(List(Int)) pad_fds(List(List(Int)) s, Int n) {
@@ -861,7 +924,7 @@ Int hang_up(List(Tty) ts, Int i) {
 // Start
 // ============================================================================
 
-type Args = { Str run; Int idle; Int keep; Bool ephemeral; Bool unconfined; Bool ok; Bool busy; Str build; };
+type Args = { Str run; Int idle; Int keep; Bool ephemeral; Bool unconfined; Bool ok; Bool busy; Str build; List(Str) hkeys; Int life; };
 
 Bool hex_build(Str h) { return str_len(h) == 64 && hex_lower(bytes_of(h), 0); }
 Bool hex_lower(List(Int) b, Int i) { return i >= b.len() || (((b[i] >= 48 && b[i] <= 57) || (b[i] >= 97 && b[i] <= 102)) && hex_lower(b, i + 1)); }
@@ -871,24 +934,51 @@ Args parse(Int i, Args a) {
     if (i >= args.count()) { return a; }
     Str f = args.get(i);
     Bool num = i + 1 < args.count() && str_is_int(args.get(i + 1)) && str_parse_int(args.get(i + 1)) > 0;
-    if (f == "--ephemeral") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = true, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build}); }
-    if (f == "--run" && i + 1 < args.count()) { return parse(i + 2, Args {.run = args.get(i + 1), .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build}); }
-    if (f == "--idle" && num) { return parse(i + 2, Args {.run = a.run, .idle = str_parse_int(args.get(i + 1)), .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build}); }
-    if (f == "--keep" && num) { return parse(i + 2, Args {.run = a.run, .idle = a.idle, .keep = str_parse_int(args.get(i + 1)), .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build}); }
+    if (f == "--ephemeral") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = true, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build, .hkeys = a.hkeys, .life = a.life}); }
+    if (f == "--run" && i + 1 < args.count()) { return parse(i + 2, Args {.run = args.get(i + 1), .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build, .hkeys = a.hkeys, .life = a.life}); }
+    if (f == "--idle" && num) { return parse(i + 2, Args {.run = a.run, .idle = str_parse_int(args.get(i + 1)), .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build, .hkeys = a.hkeys, .life = a.life}); }
+    if (f == "--keep" && num) { return parse(i + 2, Args {.run = a.run, .idle = a.idle, .keep = str_parse_int(args.get(i + 1)), .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build, .hkeys = a.hkeys, .life = a.life}); }
     // A test hook: always under load, so every handshake needs a cookie.
-    if (f == "--test-busy") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = true, .build = a.build}); }
+    if (f == "--test-busy") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = true, .build = a.build, .hkeys = a.hkeys, .life = a.life}); }
     // The build's SHA-256, which the start command checked the file
     // against just before running it (core/pyclient.resid run_command).
-    if (f == "--build" && i + 1 < args.count() && hex_build(args.get(i + 1))) { return parse(i + 2, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = args.get(i + 1)}); }
-    if (f == "--allow-unconfined") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = true, .ok = a.ok, .busy = a.busy, .build = a.build}); }
-    return Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = false, .busy = a.busy, .build = a.build};
+    if (f == "--build" && i + 1 < args.count() && hex_build(args.get(i + 1))) { return parse(i + 2, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = args.get(i + 1), .hkeys = a.hkeys, .life = a.life}); }
+    // Host key files to accept besides /etc/ssh's (the test suite's sshd),
+    // and a lifetime shorter than 12 hours (tests).
+    if (f == "--host-key" && i + 1 < args.count()) { return parse(i + 2, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build, .hkeys = a.hkeys.concat([args.get(i + 1)]), .life = a.life}); }
+    if (f == "--lifetime" && num && str_parse_int(args.get(i + 1)) < 43200) { return parse(i + 2, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = a.ok, .busy = a.busy, .build = a.build, .hkeys = a.hkeys, .life = str_parse_int(args.get(i + 1))}); }
+    if (f == "--allow-unconfined") { return parse(i + 1, Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = true, .ok = a.ok, .busy = a.busy, .build = a.build, .hkeys = a.hkeys, .life = a.life}); }
+    return Args {.run = a.run, .idle = a.idle, .keep = a.keep, .ephemeral = a.ephemeral, .unconfined = a.unconfined, .ok = false, .busy = a.busy, .build = a.build, .hkeys = a.hkeys, .life = a.life};
 }
 
 @requires(args, network, environment, declassify, clock(readonly), process, filesystem)
 Int main() {
     if (args.count() >= 2 && args.get(1) == "xfer") { return xfer_main(); }
     if (args.count() == 3 && args.get(1) == "check-confinement") { return check_confinement(args.get(2)); }
-    return serve_main();
+    return serve_main(host_keys(args_host_keys(2, [])));
+}
+
+@requires(args)
+List(Str) args_host_keys(Int i, List(Str) acc) {
+    if (i + 1 >= args.count()) { return acc; }
+    return args_host_keys(i + 1, if (args.get(i) == "--host-key") { acc.concat([args.get(i + 1)]) } else { acc });
+}
+
+// This host's SSH host keys, as key blobs: the .pub files sshd's keys
+// have by default, or the files named instead.
+@requires(filesystem)
+List(List(Int)) host_keys(List(Str) given) {
+    List(Str) files = if (given.len() > 0) { given } else { ["/etc/ssh/ssh_host_ed25519_key.pub", "/etc/ssh/ssh_host_ecdsa_key.pub", "/etc/ssh/ssh_host_rsa_key.pub"] };
+    return keys_of(files, 0, []);
+}
+
+@requires(filesystem)
+List(List(Int)) keys_of(List(Str) fs, Int i, List(List(Int)) acc) {
+    if (i >= fs.len()) { return acc; }
+    List(Int) b = if (filesystem.exists(fs[i])) { filesystem.read_bytes(fs[i]) } else { [] };
+    List(Str) w = str_split(str_trim(ascii_text(if (b.len() > 16384) { b[0..16384] } else { b })), " ");
+    List(Int) blob = if (w.len() >= 2) { base64_decode(w[1]) } else { [] };
+    return keys_of(fs, i + 1, if (blob.len() > 0) { acc.concat([blob]) } else { acc });
 }
 
 // The daemon's confinement (SPEC 8.4): Landlock with no file writable or
@@ -922,24 +1012,26 @@ Int check_confinement(Str file) {
 Str allowed(Bool b) { return if (b) { "allowed" } else { "refused" }; }
 
 @requires(args, network, environment, declassify, clock(readonly), process)
-Int serve_main() {
+Int serve_main(List(List(Int)) hks) {
     if (args.count() < 2 || args.get(1) != "serve") { eprintln("usage: pylond serve --run DIR --build SHA256 [--idle SECONDS] [--keep SECONDS] [--ephemeral]"); return 2; }
-    Args a = parse(2, Args {.run = "", .idle = 600, .keep = 604800, .ephemeral = false, .unconfined = false, .ok = true, .busy = false, .build = ""});
+    Args a = parse(2, Args {.run = "", .idle = 600, .keep = 604800, .ephemeral = false, .unconfined = false, .ok = true, .busy = false, .build = "", .hkeys = [], .life = 0});
     if (!a.ok || str_len(a.run) == 0 || str_len(a.build) == 0) { eprintln("usage: pylond serve --run DIR --build SHA256 [--idle SECONDS] [--keep SECONDS] [--ephemeral]"); return 2; }
     Str addr = server_addr();
     if (str_len(addr) == 0) { eprintln("pylond: not started over SSH (no SSH_CONNECTION)"); return 2; }
-    List(Int) hello = read_stdin(boot_hello_len(), []);
+    List(Int) head = read_stdin(boot_hello_head(), []);
+    Int hn = boot_hello_len_of(head);
+    List(Int) hello = if (hn > 0) { read_stdin(hn, head) } else { head };
     Str path = ctl_path(a.run, addr, a);
-    // A daemon already serving this address takes the new client.
+    // A daemon already serving this address takes the new client; its
+    // reply, or its refusal, goes back to the client.
     Int c = resid_unix_connect(path);
     if (c >= 0) {
         _ = resid_unix_deadline(c, 5000);
         _ = resid_unix_send(c, hello);
         List(Int) reply = recv_n(c, boot_reply_len(), []);
         _ = resid_unix_close(c);
-        if (reply.len() != boot_reply_len()) { eprintln("pylond: the session daemon refused the bootstrap"); return 1; }
-        _ = print_bytes(reply);
-        return 0;
+        _ = print_bytes(if (reply.len() > 0) { reply } else { refusal_magic().concat(bytes_of("the session daemon did not answer")) });
+        return if (reply.len() == boot_reply_len()) { 0 } else { 1 };
     }
     Int broker = resid_pty_broker("env TERM=xterm-256color " + login_shell() + " -l");
     if (broker < 0) { eprintln("pylond: cannot start the terminal broker"); return 1; }
@@ -957,9 +1049,10 @@ Int serve_main() {
     if (conf == 0 && !a.unconfined) { _ = resid_unix_close(ctl); eprintln("pylond: this kernel cannot confine pylond (no Landlock), so it will not serve; Pylon stays on SSH for this host (or allow an unconfined pylond for it)"); return 3; }
     Int now = clock.monotonic_ns();
     Srv v0 = Srv {.s = static_new(), .udp = udp, .port = resid_udp_port(udp), .ctl = ctl, .peers = [], .ttys = [], .next_id = 1, .broker = broker,
-        .idle_ns = a.idle * 1000000000, .keep_ns = a.keep * 1000000000, .ephemeral = a.ephemeral, .last_client = now, .xfer = xfer, .xfs = [], .ck = ck_new(a.busy, now)};
-    BootS served = boot_serve(hello, v0.s, v0.port);
-    if (!served.boot.ok) { _ = resid_unix_close(ctl); eprintln("pylond: malformed bootstrap"); return 1; }
+        .idle_ns = a.idle * 1000000000, .keep_ns = a.keep * 1000000000, .ephemeral = a.ephemeral, .last_client = now, .xfer = xfer, .xfs = [], .ck = ck_new(a.busy, now),
+        .hks = hks, .life_ns = if (a.life > 0) { a.life * 1000000000 } else { lifetime_ns() }};
+    BootS served = boot_serve(hello, v0.s, v0.port, hks);
+    if (!served.boot.ok) { _ = print_bytes(served.reply); _ = resid_unix_close(ctl); eprintln("pylond: " + served.why); return 1; }
     _ = print_bytes(served.reply);
     // From here on nothing is written to the SSH channel.
     return serve_loop(add_peer(v0, served.boot, now));

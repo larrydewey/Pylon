@@ -1,0 +1,138 @@
+// A subset of OpenSSH's client configuration (ssh_config(5)), read only
+// for where to connect: `Host` sections (patterns with `*`, `?` and `!`)
+// and in them `HostName`, `User`, `Port` and `ProxyJump` (one hop,
+// [USER@]HOST[:PORT]). As in OpenSSH, the first value found for a
+// keyword wins, in the file's order, and lines before the first `Host`
+// apply to every host; the command line overrides the file.
+//
+// Everything else is ignored and never acted on: ProxyCommand,
+// LocalCommand, IdentityFile, Include (no other file is read), Match
+// (its options are skipped, as Pylon cannot evaluate its criteria), and
+// any option that would weaken a check (StrictHostKeyChecking,
+// UserKnownHostsFile, Ciphers, ...): Pylon's own rules for those are not
+// configuration (SPEC 5).
+//
+// The file only says where an alias leads. Host trust (pins, host CAs,
+// SSHFP) applies to the HostName it resolves to, never to the alias: an
+// alias is a local nickname, and a pin made under one would vouch for
+// whatever address the alias names next. The CLI therefore rewrites the
+// target to the resolved name before anything is looked up or connected
+// (cli/pylon.resid, resolve_targets).
+
+// What the file says of one host; "" (port 0) where it says nothing.
+// jump is "none" when ProxyJump none was the first value. err: why the
+// file's value cannot be used ("" when it can).
+pub type SshHost = { Str hostname; Str user; Int port; Str jump; Str err; };
+
+pub SshHost ssh_none() { return SshHost {.hostname = "", .user = "", .port = 0, .jump = "", .err = ""}; }
+
+// The settings for `alias` (as typed on the command line) in the file's
+// text.
+pub SshHost ssh_config_for(Str text, Str alias) {
+    return cfg_lines(str_split(text, "\n"), 0, str_to_lower(alias), alias, true, ssh_none());
+}
+
+SshHost cfg_lines(List(Str) ls, Int i, Str host, Str alias, Bool active, SshHost acc) {
+    if (i >= ls.len() || str_len(acc.err) > 0) { return acc; }
+    Str line = str_trim(str_replace(ls[i], "\t", " "));
+    if (str_len(line) == 0 || str_starts_with(line, "#")) { return cfg_lines(ls, i + 1, host, alias, active, acc); }
+    Int sp = first_sep(line, 0);
+    Str kw = str_to_lower(str_slice(line, 0, sp));
+    Str rest0 = str_trim(str_slice(line, sp, str_len(line)));
+    Str rest = if (str_starts_with(rest0, "=")) { str_trim(str_slice(rest0, 1, str_len(rest0))) } else { rest0 };
+    if (kw == "host") { return cfg_lines(ls, i + 1, host, alias, host_matches(words(rest), host), acc); }
+    // Match's criteria are not evaluated: its options apply to no host.
+    if (kw == "match") { return cfg_lines(ls, i + 1, host, alias, false, acc); }
+    SshHost next = if (active) { cfg_set(acc, kw, unquote(first_word(rest)), rest, alias) } else { acc };
+    return cfg_lines(ls, i + 1, host, alias, active, next);
+}
+
+// The end of the keyword: the first space or '='.
+Int first_sep(Str s, Int i) {
+    if (i >= str_len(s)) { return i; }
+    Int c = str_char_at(s, i);
+    if (c == 32 || c == 61) { return i; }
+    return first_sep(s, i + 1);
+}
+
+List(Str) words(Str s) { return words_acc(str_split(s, " "), 0, []); }
+
+List(Str) words_acc(List(Str) p, Int i, List(Str) acc) {
+    if (i >= p.len()) { return acc; }
+    Str w = unquote(str_trim(p[i]));
+    return words_acc(p, i + 1, if (str_len(w) > 0) { acc.concat([w]) } else { acc });
+}
+
+Str first_word(Str s) {
+    List(Str) w = words(s);
+    return if (w.len() > 0) { w[0] } else { "" };
+}
+
+Str unquote(Str s) {
+    Int n = str_len(s);
+    return if (n >= 2 && str_starts_with(s, "\"") && str_ends_with(s, "\"")) { str_slice(s, 1, n - 1) } else { s };
+}
+
+// One option of an applicable section; a keyword already set keeps its
+// first value.
+SshHost cfg_set(SshHost h, Str kw, Str v, Str all, Str alias) {
+    if (kw == "hostname" && str_len(h.hostname) == 0) {
+        Bool tokens_ok = !str_contains(str_replace(str_replace(v, "%%", ""), "%h", ""), "%");
+        if (str_len(v) == 0 || !tokens_ok) { return cfg_err(h, "HostName " + v + ": only %h and %% are understood"); }
+        Str e = expand_h(v, alias);
+        return SshHost {.hostname = e, .user = h.user, .port = h.port, .jump = h.jump, .err = ""};
+    }
+    if (kw == "user" && str_len(h.user) == 0) {
+        if (str_len(v) == 0 || str_contains(v, "%") || str_contains(v, "@")) { return cfg_err(h, "User " + v + ": not a plain user name"); }
+        return SshHost {.hostname = h.hostname, .user = v, .port = h.port, .jump = h.jump, .err = ""};
+    }
+    if (kw == "port" && h.port == 0) {
+        Bool ok = str_is_int(v) && str_parse_int(v) >= 1 && str_parse_int(v) <= 65535;
+        if (!ok) { return cfg_err(h, "Port " + v + ": not a port number"); }
+        return SshHost {.hostname = h.hostname, .user = h.user, .port = str_parse_int(v), .jump = h.jump, .err = ""};
+    }
+    if (kw == "proxyjump" && str_len(h.jump) == 0) {
+        Bool one = words(all).len() == 1 && !str_contains(v, ",") && !str_contains(v, "://") && !str_contains(v, "%");
+        if (!one) { return cfg_err(h, "ProxyJump " + all + ": Pylon takes one jump host, as [USER@]HOST[:PORT]"); }
+        return SshHost {.hostname = h.hostname, .user = h.user, .port = h.port, .jump = if (str_to_lower(v) == "none") { "none" } else { v }, .err = ""};
+    }
+    return h;
+}
+
+SshHost cfg_err(SshHost h, Str e) { return SshHost {.hostname = h.hostname, .user = h.user, .port = h.port, .jump = h.jump, .err = e}; }
+
+// %h is the alias as typed, %% a percent sign (the caller refuses any
+// other token).
+Str expand_h(Str v, Str alias) { return eh_acc(v, 0, alias, ""); }
+
+Str eh_acc(Str v, Int i, Str alias, Str acc) {
+    if (i >= str_len(v)) { return acc; }
+    Str two = if (i + 1 < str_len(v)) { str_slice(v, i, i + 2) } else { "" };
+    if (two == "%h") { return eh_acc(v, i + 2, alias, acc + alias); }
+    if (two == "%%") { return eh_acc(v, i + 2, alias, acc + "%"); }
+    return eh_acc(v, i + 1, alias, acc + str_slice(v, i, i + 1));
+}
+
+// Whether a Host line's patterns cover `host` (lower case): some pattern
+// matches and no negated one (`!pattern`) does.
+pub Bool host_matches(List(Str) pats, Str host) { return hm_acc(pats, 0, host, false); }
+
+Bool hm_acc(List(Str) pats, Int i, Str host, Bool found) {
+    if (i >= pats.len()) { return found; }
+    Str p = str_to_lower(pats[i]);
+    Bool neg = str_starts_with(p, "!");
+    Str pat = if (neg) { str_slice(p, 1, str_len(p)) } else { p };
+    Bool m = glob(pat, 0, host, 0);
+    if (neg && m) { return false; }
+    return hm_acc(pats, i + 1, host, found || (!neg && m));
+}
+
+// `*` any run of characters, `?` any one; everything else itself.
+pub Bool glob(Str p, Int pi, Str s, Int si) {
+    if (pi >= str_len(p)) { return si >= str_len(s); }
+    Int c = str_char_at(p, pi);
+    if (c == 42) { return glob(p, pi + 1, s, si) || (si < str_len(s) && glob(p, pi, s, si + 1)); }
+    if (si >= str_len(s)) { return false; }
+    if (c == 63 || c == str_char_at(s, si)) { return glob(p, pi + 1, s, si + 1); }
+    return false;
+}

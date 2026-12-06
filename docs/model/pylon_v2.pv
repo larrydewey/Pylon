@@ -1,0 +1,233 @@
+(* The Pylon protocol, version 2 (SPEC 9.7, core/proto.resid): bootstrap
+   inside SSH bound to the SSH session, the UDP handshake, the first data
+   packets.
+
+   A symbolic (Dolev-Yao) model for ProVerif 2.x:
+       docs/model/run.sh   (each query on its own; all at once runs out of memory)
+   Each query states one property of SPEC 3 / 9. The model follows the
+   code:
+
+   - SSH: a verified SSH session is a channel to one host, named by the
+     host key the client verified (hk) and the session's exchange hash h.
+     The honest client logs in to the honest host T (key hkT) over a
+     private channel, and also to a host M the attacker runs (key hkM),
+     over a channel the attacker owns. pylond serves a hello only when
+     the host key in it is its host's; the psk is derived over h and the
+     host key.
+   - X25519 is Diffie-Hellman with the usual commuting equation; ML-KEM is
+     a KEM whose shared secret only the holder of the decapsulation key
+     recovers; HMAC/HKDF and SHA-256 are random oracles; ChaCha20-Poly1305
+     is an AEAD that authenticates its associated data.
+   - The stamp's counter is a fresh value the responder records (it takes
+     each only once, as pylond takes only a larger counter); the receiver
+     indices are fresh values in the transcript. mac1/mac2 are DoS filters
+     keyed by values the psk gives (anyone with it computes them): they
+     add no authentication, and are left out.
+   - Compromise: phase 1 leaks the long-term secrets (both statics, the
+     psk) to state forward secrecy.
+   - The relay (a pylond the attacker starts on T, fed a bootstrap made
+     with M) is modelled in pylon_v2_relay.pv, at the bootstrap: what it
+     must show is that T's pylond and the client never agree on a psk
+     unless the client verified T's key. Here, given the psk, the
+     handshake is shown to give the client and pylond the same keys,
+     secret, for the same statics and host key.
+   - One handshake per bootstrap, bootstraps unbounded: a rekey is another
+     handshake with the same psk, which the attacker may also learn in
+     phase 1, so it adds no case the model lacks (and the nested
+     replication made saturation run out of memory).
+
+   Not modelled: the replay window and counters of data packets, key
+   slots and roaming (core/link.resid; their tests are in
+   tests/link_test.resid), cookies, rekey timing, streams. *)
+
+set ignoreTypes = false.
+
+(* ---------------------------------------------------------------- types *)
+type key.
+type nonce.
+
+free c: channel.
+
+(* Diffie-Hellman (X25519) *)
+type G.
+type exponent.
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+(*DLOG*)
+
+(* ML-KEM-768 *)
+type kemsk.
+type kempk.
+type kemct.
+fun kempub(kemsk): kempk.
+fun kemenc_ct(kempk, nonce): kemct.
+fun kemenc_ss(kempk, nonce): bitstring.
+fun kemdec(kemsk, kemct): bitstring
+reduc forall sk: kemsk, r: nonce; kemdec(sk, kemenc_ct(kempub(sk), r)) = kemenc_ss(kempub(sk), r).
+
+(* Hashes and key derivation (random oracles) *)
+fun H(bitstring): bitstring.
+fun hkdf_ck(bitstring, bitstring): bitstring.    (* HKDF2(ck, ikm).a *)
+fun hkdf_k(bitstring, bitstring): key.           (* HKDF2(ck, ikm).b *)
+fun split_i2r(bitstring, bitstring): key.        (* HKDF2(ck, h4).a *)
+fun split_r2i(bitstring, bitstring): key.        (* HKDF2(ck, h4).b *)
+(* HKDF(salt label, K_kem, h | SHA-256(hk) | c_pub | s_pub | SHA-256(ek) | ct | sid) *)
+fun psk_of(bitstring, bitstring, bitstring, G, G, kempk, kemct, nonce): bitstring.
+
+fun g2b(G): bitstring [data, typeConverter].
+fun pk2b(kempk): bitstring [data, typeConverter].
+fun ct2b(kemct): bitstring [data, typeConverter].
+fun n2b(nonce): bitstring [data, typeConverter].
+
+const h0: bitstring.        (* SHA-256 of the protocol's name, also ck0 *)
+const empty: bitstring.
+
+(* AEAD (ChaCha20-Poly1305 with a zero nonce, each key used once) *)
+fun aead(key, bitstring, bitstring): bitstring.
+reduc forall k: key, m: bitstring, ad: bitstring; open(k, aead(k, m, ad), ad) = m.
+
+(* Host keys: T's (honest) and M's (the attacker's) are public. *)
+free hkT: bitstring.
+free hkM: bitstring.
+
+(* ------------------------------------------------------------- events *)
+event InitSent(G, G, bitstring, G, nonce).                (* c_pub, s_pub, hk the client verified, e_c, counter *)
+event RespAccepted(G, G, bitstring, G, G, nonce, key, key). (* pylond: c_pub, s_pub, its host key, e_c, e_s, counter, i2r, r2i *)
+event InitAccepted(G, G, bitstring, G, G, key, key).      (* client: c_pub, s_pub, hk, e_c, e_s, i2r, r2i *)
+event RespKeys(G, G, bitstring, G, G, key, key).          (* pylond, as RespAccepted without the counter *)
+event ClientSent(bitstring, bitstring).                   (* hk, payload *)
+event ServerGot(G, bitstring, bitstring).                 (* c_pub, host key, payload *)
+
+free cs: exponent [private].
+free ss: exponent [private].
+free up_secret: bitstring [private].
+free down_secret: bitstring [private].
+
+(* ------------------------------------------------------------ queries *)
+(* Q1-Q2 secrecy of data between the client and T, both ways *)
+query attacker(up_secret).
+query attacker(down_secret).
+(* Q3 T's pylond takes a session for the honest client's key only from an
+   init that client sent believing it was logged in to T: a bootstrap made
+   with M and relayed to T never yields one (no misbinding) *)
+query ec: G, es: G, ts: nonce, k1: key, k2: key;
+    event(RespAccepted(exp(g, cs), exp(g, ss), hkT, ec, es, ts, k1, k2)) ==> event(InitSent(exp(g, cs), exp(g, ss), hkT, ec, ts)).
+(* Q4 ... once per init (a replayed init yields no second session) *)
+query ec: G, es: G, ts: nonce, k1: key, k2: key;
+    inj-event(RespAccepted(exp(g, cs), exp(g, ss), hkT, ec, es, ts, k1, k2)) ==> inj-event(InitSent(exp(g, cs), exp(g, ss), hkT, ec, ts)).
+(* Q5 the client, logged in to T, takes only keys T's pylond derived for it
+   [reduced: run without the phase-1 compromise, which cannot add a phase-0
+   acceptance, and without the client logged in to M, whose sessions are
+   keyed by another psk; with both, saturation ran out of 16 GB] *)
+query ec: G, es: G, k1: key, k2: key;
+    event(InitAccepted(exp(g, cs), exp(g, ss), hkT, ec, es, k1, k2)) ==> event(RespKeys(exp(g, cs), exp(g, ss), hkT, ec, es, k1, k2)).
+(* Q6 data T's pylond takes from the honest client's key was sent by the
+   client to T *)
+query m: bitstring;
+    event(ServerGot(exp(g, cs), hkT, m)) ==> event(ClientSent(hkT, m)).
+
+(* ---------------------------------------------------------- processes *)
+(* The client of one SSH session (host key hk, exchange hash h). *)
+let client(ssh: channel, cs: exponent, up: bitstring, h: bitstring, hk: bitstring) =
+    new bdk: kemsk;
+    out(ssh, (exp(g, cs), kempub(bdk), h, hk));
+    in(ssh, (spub: G, bct: kemct, sid: nonce));
+    let kk = kemdec(bdk, bct) in
+    let psk = psk_of(kk, h, hk, exp(g, cs), spub, kempub(bdk), bct, sid) in
+    (*P1*)(phase 1; out(c, psk)) | (
+    new ec: exponent; new edk: kemsk; new ts: nonce; new idx: nonce;
+    let h1 = H((h0, g2b(spub), g2b(exp(g, cs)))) in
+    let h2 = H((h1, n2b(idx), g2b(exp(g, ec)), pk2b(kempub(edk)))) in
+    let ck1 = hkdf_ck(h0, g2b(exp(spub, ec))) in
+    let ck2 = hkdf_ck(ck1, g2b(exp(spub, cs))) in
+    let ck2p = hkdf_ck(ck2, psk) in
+    let k1 = hkdf_k(ck2, psk) in
+    let enc = aead(k1, n2b(ts), h2) in
+    let h3 = H((h2, enc)) in
+    let body = (idx, exp(g, ec), kempub(edk), enc) in
+    event InitSent(exp(g, cs), spub, hk, exp(g, ec), ts);
+    out(c, body);
+    in(c, (idxs: nonce, =idx, es: G, ect: kemct, conf: bitstring));
+    let h4 = H((h3, n2b(idxs), n2b(idx), g2b(es), ct2b(ect))) in
+    let kq = kemdec(edk, ect) in
+    let ck3 = hkdf_ck(hkdf_ck(hkdf_ck(ck2p, g2b(exp(es, ec))), g2b(exp(es, cs))), (kq, ct2b(ect))) in
+    let k2 = hkdf_k(ck3, psk) in
+    let (=empty) = open(k2, conf, h4) in
+    let ckf = hkdf_ck(ck3, psk) in
+    let i2r = split_i2r(ckf, h4) in
+    let r2i = split_r2i(ckf, h4) in
+    event InitAccepted(exp(g, cs), spub, hk, exp(g, ec), es, i2r, r2i);
+    event ClientSent(hk, up);
+    out(c, aead(i2r, up, empty));
+    in(c, d: bitstring);
+    let msg = open(r2i, d, empty) in 0
+    ).
+
+(* pylond on the host whose key is myhk. *)
+table seen(G, nonce).
+let server(ssh: channel, ss: exponent, down: bitstring, myhk: bitstring, cfix: G) =
+    in(ssh, (cpub: G, bek: kempk, h: bitstring, hk: bitstring));
+    if cpub = cfix then
+    (*BIND*) if hk = myhk then
+    new br: nonce; new sid: nonce;
+    let bct = kemenc_ct(bek, br) in
+    let psk = psk_of(kemenc_ss(bek, br), h, (*HK*)hk, cpub, exp(g, ss), bek, bct, sid) in
+    out(ssh, (exp(g, ss), bct, sid));
+    (*P1*)(phase 1; out(c, psk)) | (
+    in(c, (idx: nonce, ec: G, ek: kempk, enc: bitstring));
+    let h1 = H((h0, g2b(exp(g, ss)), g2b(cpub))) in
+    let h2 = H((h1, n2b(idx), g2b(ec), pk2b(ek))) in
+    let ck1 = hkdf_ck(h0, g2b(exp(ec, ss))) in
+    let ck2 = hkdf_ck(ck1, g2b(exp(cpub, ss))) in
+    let k1 = hkdf_k(ck2, psk) in
+    let n2b(ts) = open(k1, enc, h2) in
+    get seen(=cpub, =ts) in 0 else
+    insert seen(cpub, ts);
+    let ck2p = hkdf_ck(ck2, psk) in
+    let h3 = H((h2, enc)) in
+    new es: exponent; new kr: nonce; new idxs: nonce;
+    let ect = kemenc_ct(ek, kr) in
+    let h4 = H((h3, n2b(idxs), n2b(idx), g2b(exp(g, es)), ct2b(ect))) in
+    let ck3 = hkdf_ck(hkdf_ck(hkdf_ck(ck2p, g2b(exp(ec, es))), g2b(exp(cpub, es))), (kemenc_ss(ek, kr), ct2b(ect))) in
+    let k2 = hkdf_k(ck3, psk) in
+    let conf = aead(k2, empty, h4) in
+    let ckf = hkdf_ck(ck3, psk) in
+    let i2r = split_i2r(ckf, h4) in
+    let r2i = split_r2i(ckf, h4) in
+    event RespAccepted(cpub, exp(g, ss), myhk, ec, exp(g, es), ts, i2r, r2i);
+    event RespKeys(cpub, exp(g, ss), myhk, ec, exp(g, es), i2r, r2i);
+    out(c, (idxs, idx, exp(g, es), ect, conf));
+    out(c, aead(r2i, down, empty));
+    in(c, d: bitstring);
+    let m = open(i2r, d, empty) in
+    event ServerGot(cpub, myhk, m)
+    ).
+
+free pub_up: bitstring.
+free pub_down: bitstring.
+
+process
+    new ssh: channel;                    (* the honest client's SSH session to T *)
+    out(c, (exp(g, cs), exp(g, ss)));    (* public keys are public *)
+    (
+      (! new h: bitstring; out(c, h); client(ssh, cs, up_secret, h, hkT))
+    | (! server(ssh, ss, down_secret, hkT, exp(g, cs)))
+    (* A pylond the attacker starts on T with a bootstrap of its own (the
+       relay) is pylon_v2_relay.pv's: with it here saturation ran out of
+       memory. *)
+    (* the honest client logged in to M, which the attacker runs *)
+    (*M*)| (new mssh: channel; out(c, mssh); ! new hm: bitstring; out(c, hm); client(mssh, cs, pub_up, hm, hkM))
+    (* phase 1: after the sessions, both statics leak *)
+    (*P1*)| (phase 1; out(c, (cs, ss)))
+    )
+
+(* Expected: Q1-Q6 true. Q1-Q2 hold with phase 1 leaking both statics and
+   the psk: forward secrecy rests on the handshake's ephemeral X25519 and
+   ephemeral ML-KEM. The variants (docs/model/run.sh makes and runs them,
+   one query at a time):
+   - pylon_v2_quantum: an attacker who takes discrete logs (dlog): Q1-Q2
+     still true (the psk and every session key rest on ML-KEM too).
+   - pylon_v2_kci: the client's static leaks at the start: Q5 still true.
+   - pylon_v2_relay / _relay_nobind: the bootstrap's binding to SSH (its
+     own file). *)

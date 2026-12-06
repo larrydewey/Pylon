@@ -29,6 +29,9 @@ cat user_*.pub > authorized_keys
 chmod 600 authorized_keys
 mkdir -p /run/sshd 2>/dev/null || true
 export PYLON_HOME="$WORK/pylon"
+# pylond serves a bootstrap only for an SSH host key of its host's (SPEC
+# 9.7); the test sshd's keys are these, not /etc/ssh's.
+export PYLON_TEST_HOST_KEYS="$WORK/host_ed25519.pub:$WORK/host_ecdsa.pub:$WORK/host_rsa.pub"
 USER_NAME="$(id -un)"
 # IPv6 loopback: sshd listens on ::1 too when the system has it.
 HAVE6=0
@@ -93,6 +96,8 @@ check "pin accepts the out-of-band fingerprint" 0 "pinned" \
     "$PYLON" pin -p $PORT 127.0.0.1 "$(fp host_ed25519.pub)"
 check "pin: the pins are the owner's alone (0600)" 0 "600" \
     stat -c %a "$PYLON_HOME/known_hosts"
+check "pin: the pin history is the owner's alone too (0600)" 0 "600" \
+    stat -c %a "$PYLON_HOME/pin_history"
 check "exec, stdout and exit status"           7 "hello" \
     "$PYLON" -p $PORT "$USER_NAME@127.0.0.1" 'echo hello; exit 7'
 check "used publickey-hostbound"               0 "" \
@@ -730,6 +735,15 @@ except socket.timeout:
         bash -c "'$PYLON' get -p $PORT $PYF '$USER_NAME@127.0.0.1:$HD/pf.bin' pg.bin 2>/dev/null && sha256sum pg.bin"
     check "pylon protocol: get refuses to replace a local file" 1 "or --resume to continue it" \
         "$PYLON" get -p $PORT $PYF "$USER_NAME@127.0.0.1:$HD/pf.bin" pg.bin
+    # The file helper reaches a file only without a symbolic link on the
+    # way: a link in \$HOME cannot lead it to a hidden file or out of \$HOME.
+    mkdir -p "$HOME/$HD/hid"; echo secret > "$HOME/$HD/hid/.k"; ln -sfn "$HOME/$HD/hid/.k" "$HOME/$HD/lnk"; ln -sfn "$HOME/$HD/hid" "$HOME/$HD/dl"
+    check "pylon protocol: get refuses a symbolic link" 1 "reached without a symbolic link" \
+        "$PYLON" get -p $PORT $PYF "$USER_NAME@127.0.0.1:$HD/lnk" pl.bin
+    check "pylon protocol: put refuses a link on the way" 1 "reached without a symbolic link" \
+        "$PYLON" put -p $PORT $PYF pf.bin "$USER_NAME@127.0.0.1:$HD/dl/new.bin"
+    check "pylon protocol: nothing written through the links" 0 "secret" \
+        bash -c "cat '$HOME/$HD/hid/.k'; test ! -e '$HOME/$HD/hid/new.bin'"
     check "pylon protocol: an interrupted get" 1 "stopped" \
         env PYLON_TEST_STOP_AFTER=1000000 "$PYLON" get -p $PORT $PYF "$USER_NAME@127.0.0.1:$HD/pf.bin" pi.bin
     check "pylon protocol: get --resume continues where it stopped" 0 "resumed at 983040" \
@@ -776,6 +790,15 @@ except socket.timeout:
         bash -c "sleep 2.5; curl -s -m 60 --limit-rate 600k http://127.0.0.1:$((PORT + 12))/big.bin | sha256sum"
     check "pylon protocol: the keys did change" 0 "" bash -c "test \$(grep -c 'new session keys' pk.log) -ge 3"
     kill $PK 2>/dev/null; wait $PK 2>/dev/null
+    # SPEC 9.7: a bootstrap that reaches a pylond whose host does not have
+    # the SSH host key the client verified (a server relaying it to
+    # another) is refused, and nothing is served.
+    check "pylon protocol: a bootstrap for another host's key is refused" 1 "the SSH host key the client verified is not one of this host's" \
+        env PYLON_TEST_HOST_KEYS="$WORK/host_other.pub" "$PYLON" -p $PORT -N -L $((PORT + 17)):127.0.0.1:$W2 $PYF "$USER_NAME@127.0.0.1"
+    # SPEC 10.4 (REVIEW PR-1): a connection ends at its lifetime (12 hours;
+    # 4 s under the test hook), pylond saying so.
+    check "pylon protocol: a connection ends at its lifetime, and says so" 1 "pylond ended this connection" \
+        env PYLON_TEST_LIFETIME_SECS=4 timeout 30 "$PYLON" -p $PORT -N -L $((PORT + 18)):127.0.0.1:$W2 $PYF "$USER_NAME@127.0.0.1"
     kill $PR $WEB2 2>/dev/null; wait $PR $WEB2 2>/dev/null
     check "pylon protocol: a terminal (type, resize, paste, exit status)" 0 "interactive ok" \
         python3 "$(dirname "$HOSTILE")/pty_drive.py" "$PYLON" -p $PORT $PYF "$USER_NAME@127.0.0.1"
@@ -1006,6 +1029,214 @@ hostile long-banner  "banner line is too long"
 hostile ssh1         "does not speak SSH 2.0"
 hostile bad-padding  "malformed packet"
 hostile ignore-in-kex "unexpected message during key exchange" --allow-no-strict
+
+# --- post-quantum required where it was had, keepalive, -R limits, ssh_config,
+# --- command-line basics, connection errors ---------------------------------
+# Ports PORT+30 and up. Cases that would disturb the suite's pins or
+# records use a PYLON_HOME of their own.
+start_sshd "HostKey $WORK/host_ed25519"
+TESTS_DIR="$(dirname "$HOSTILE")"
+check "cli: --version"                         0 "^pylon 1.0.0$" \
+    "$PYLON" --version
+check "cli: -h prints the usage on standard output, exit 0" 0 "usage: pylon" \
+    bash -c "'$PYLON' -h 2>/dev/null"
+check "cli: -l USER gives the user"            0 "l-ok" \
+    "$PYLON" -p $PORT -l "$USER_NAME" 127.0.0.1 "echo l-ok"
+check "cli: USER@HOST wins over -l"            0 "at-wins" \
+    "$PYLON" -p $PORT -l nobody-here "$USER_NAME@127.0.0.1" "echo at-wins"
+check "cli: -t runs COMMAND on a pseudo-terminal" 0 "/dev/pts/" \
+    bash -c "'$PYLON' -t -p $PORT '$USER_NAME@127.0.0.1' tty < /dev/null"
+check "cli: a COMMAND without -t has none"     1 "not a tty" \
+    "$PYLON" -p $PORT "$USER_NAME@127.0.0.1" tty
+check "cli: -T runs the shell without one, from a pipe" 0 "notty-ok" \
+    bash -c "printf 'tty; echo notty-ok\n' | '$PYLON' -T -p $PORT '$USER_NAME@127.0.0.1'"
+check "cli: -t with no COMMAND is refused"     2 "-t runs a COMMAND" \
+    "$PYLON" -t -p $PORT "$USER_NAME@127.0.0.1"
+
+# Connection errors: the runtime reports no socket error, so a refusal and
+# an unresolvable name are told apart by the lookup and the time taken.
+check "connect: nothing listening is a refusal" 1 "refused, or the host is unreachable" \
+    "$PYLON" -p $((PORT + 39)) "$USER_NAME@127.0.0.1" true
+check "connect: a name that does not resolve says so" 1 "no such host\|could not be looked up" \
+    env PYLON_DNS=127.0.0.1:9 RESID_RESOLV_CONF="nameserver 127.0.0.1" "$PYLON" -p $PORT "$USER_NAME@no-such-host.invalid" true
+
+# ~/.ssh/config (-F here): an alias leads to its HostName, User and Port,
+# and host trust is the HostName's: a pin under the alias counts for nothing.
+cat > ssh_cfg <<EOF
+Host pyl-alias
+    HostName 127.0.0.1
+    User $USER_NAME
+    Port $PORT
+    ProxyCommand false
+    LocalCommand touch $WORK/localcommand-ran
+Host pyl-jumped
+    HostName 127.0.0.1
+    User $USER_NAME
+    Port $PORT
+    ProxyJump pyl-alias
+Host pyl-twohop
+    HostName 127.0.0.1
+    ProxyJump a@b,c@d
+EOF
+check "config: an alias's HostName, User and Port" 0 "cfg-ok" \
+    "$PYLON" -F ssh_cfg pyl-alias "echo cfg-ok"
+check "config: ProxyCommand and LocalCommand are never run" 0 "" \
+    test ! -e "$WORK/localcommand-ran"
+check "config: the command line's -p wins"    1 "port $((PORT + 39))" \
+    "$PYLON" -F ssh_cfg -p $((PORT + 39)) pyl-alias true
+check "config: ProxyJump through an alias"     0 "cfg-jump-ok" \
+    "$PYLON" -F ssh_cfg pyl-jumped "echo cfg-jump-ok"
+check "config: more than one hop is refused"   2 "one jump host" \
+    "$PYLON" -F ssh_cfg "$USER_NAME@pyl-twohop" true
+check "config: -F none reads no file"          2 "give the user" \
+    "$PYLON" -F none pyl-alias true
+CFGH="$WORK/cfg-home"; mkdir -p "$CFGH"
+grep "^127.0.0.1:$PORT " "$PYLON_HOME/known_hosts" | sed "s/^127.0.0.1:$PORT /pyl-alias:$PORT /" > "$CFGH/known_hosts"
+check "config: trust is the HostName's, never the alias's" 1 "does not trust a key on first use" \
+    env PYLON_HOME="$CFGH" "$PYLON" -F ssh_cfg pyl-alias true
+check "config: pin through an alias pins the HostName" 0 "pinned 127.0.0.1:$PORT" \
+    env PYLON_HOME="$CFGH" "$PYLON" pin -F ssh_cfg pyl-alias "$(fp host_ed25519.pub)"
+check "config: then the alias connects under the HostName's pin" 0 "cfg-pinned" \
+    env PYLON_HOME="$CFGH" "$PYLON" -F ssh_cfg pyl-alias "echo cfg-pinned"
+
+# Post-quantum key exchange, sticky per host and port (a jump host has its
+# own record). The host is reached as localhost through 127.0.0.1 as the
+# jump host: two names, two records.
+if ssh -Q kex 2>/dev/null | grep -qx mlkem768x25519-sha256; then
+    PQH="$WORK/pq-home"; mkdir -p "$PQH"
+    sed -n "s/^127.0.0.1:$PORT /&/p; s/^127.0.0.1:$PORT /localhost:$PORT /p" "$PYLON_HOME/known_hosts" > "$PQH/known_hosts"
+    pq() { env PYLON_HOME="$PQH" "$PYLON" "$@"; }
+    check "pq: a post-quantum login records the host" 0 "pq-first" \
+        pq -p $PORT "$USER_NAME@127.0.0.1" "echo pq-first"
+    check "pq: the record is shown"            0 "127.0.0.1:$PORT: post-quantum key exchange required" \
+        pq pq -p $PORT 127.0.0.1 show
+    check "pq: the records are the owner's alone (0600)" 0 "600" \
+        stat -c %a "$PQH/pq_hosts"
+    check "pq: through a jump host, both are recorded" 0 "pq-jump" \
+        pq -J "$USER_NAME@127.0.0.1:$PORT" -p $PORT "$USER_NAME@localhost" "echo pq-jump"
+    check "pq: the jump host and the target have a record each" 0 "^2$" \
+        grep -c " require " "$PQH/pq_hosts"
+    start_sshd "HostKey $WORK/host_ed25519" "KexAlgorithms curve25519-sha256"
+    : > sshd.log
+    check "pq: a classical-only server is then refused" 1 "OFFERS NO POST-QUANTUM KEY EXCHANGE" \
+        pq -p $PORT "$USER_NAME@127.0.0.1" true
+    check "pq: the refusal names the fix"      1 "pylon pq -p $PORT 127.0.0.1 allow-classical" \
+        pq -p $PORT "$USER_NAME@127.0.0.1" true
+    check "pq: only the hybrid was offered (no classical exchange began)" 0 "" \
+        grep -q "no matching key exchange method" sshd.log
+    check "pq: the jump host is refused under its own record" 1 "jump host 127.0.0.1: THE SERVER OFFERS NO POST-QUANTUM" \
+        pq -J "$USER_NAME@127.0.0.1:$PORT" -p $PORT "$USER_NAME@localhost" true
+    check "pq: allow-classical clears the record" 0 "classical key exchange allowed" \
+        pq pq -p $PORT 127.0.0.1 allow-classical
+    check "pq: then the classical server lets it in" 0 "classical-ok" \
+        pq -p $PORT "$USER_NAME@127.0.0.1" "echo classical-ok"
+    check "pq: a classical login records nothing" 0 "no record" \
+        pq pq -p $PORT 127.0.0.1
+    check "pq: the target keeps its own record behind a jump host" 1 "allow-classical" \
+        pq -J "$USER_NAME@127.0.0.1:$PORT" -p $PORT "$USER_NAME@localhost" true
+    check "pq: --require-pq refuses a classical server with no record" 1 "require-pq refuses classical" \
+        pq --require-pq -p $PORT "$USER_NAME@127.0.0.1" true
+    check "pq: require records it by hand"     0 "post-quantum key exchange required" \
+        pq pq -p $PORT 127.0.0.1 require
+    check "pq: and the classical server is refused again" 1 "OFFERS NO POST-QUANTUM" \
+        pq -p $PORT "$USER_NAME@127.0.0.1" true
+    check "pq: the changes are in the pin history" 0 "pq-allow-classical 127.0.0.1:$PORT" \
+        pq history 127.0.0.1:$PORT
+    start_sshd "HostKey $WORK/host_ed25519"
+    check "pq: --require-pq against a post-quantum server" 0 "pq-required-ok" \
+        pq --require-pq -p $PORT "$USER_NAME@127.0.0.1" "echo pq-required-ok"
+else
+    echo "skip pq records: this sshd ($("$SSHD" -V 2>&1 | head -1)) has no mlkem768x25519-sha256"
+fi
+
+# Keepalive: a link that stops carrying anything (stall_proxy.py, pinned
+# under the proxy's port) ends after three unanswered keepalives, here one
+# second apart (PYLON_TEST_KEEPALIVE_SECS); one that answers stays up.
+SP=$((PORT + 30))
+grep "^127.0.0.1:$PORT " "$PYLON_HOME/known_hosts" | sed "s/^127.0.0.1:$PORT /127.0.0.1:$SP /" >> "$PYLON_HOME/known_hosts"
+python3 "$TESTS_DIR/stall_proxy.py" $SP $PORT 3 > /dev/null 2>&1 & STALL=$!
+sleep 0.5
+check "keepalive: -N ends when the link goes silent, exit 255" 255 "no answer from 127.0.0.1 for 3 s; the connection is gone" \
+    env PYLON_TEST_KEEPALIVE_SECS=1 timeout 30 "$PYLON" -p $SP -N -L $((PORT + 31)):127.0.0.1:9 "$USER_NAME@127.0.0.1"
+check "keepalive: the app hears a dead link as frame 6, state 2" 0 "frame 6 state 2: no answer from 127.0.0.1 for 3 s" \
+    python3 - "$PYLON" $SP "$USER_NAME@127.0.0.1" <<'PY'
+import os, struct, subprocess, sys, threading
+env = dict(os.environ, PYLON_TEST_KEEPALIVE_SECS="1")
+# Standard input stays open (an app that is still there); only the link dies.
+p = subprocess.Popen([sys.argv[1], "--app", "-p", sys.argv[2], sys.argv[3]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+threading.Timer(30, p.kill).start()
+out = p.stdout.read()
+p.wait()
+i = 0
+while i + 5 <= len(out):
+    t, n = out[i], struct.unpack(">I", out[i + 1:i + 5])[0]
+    body = out[i + 5:i + 5 + n]
+    if t == 6:
+        print(f"frame 6 state {body[0]}: {body[1:].decode(errors='replace')}")
+    i += 5 + n
+print(f"exit {p.returncode}")
+sys.exit(0 if p.returncode == 255 else 1)
+PY
+kill $STALL 2>/dev/null; wait $STALL 2>/dev/null
+: > sshd.log
+check "keepalive: answered keepalives keep the link up" 124 "" \
+    env PYLON_TEST_KEEPALIVE_SECS=1 timeout 5 "$PYLON" -p $PORT -N -L $((PORT + 31)):127.0.0.1:9 "$USER_NAME@127.0.0.1"
+check "keepalive: sshd received keepalive@openssh.com" 0 "" \
+    grep -q "keepalive@openssh.com" sshd.log
+
+# -R against a hostile server (evil_server.py): a flood of forwarded-tcpip
+# opens is capped at 64 channels at once, the rest refused with reason 4
+# (resource shortage); a destination that never answers holds the loop for
+# one connect, after which its connections are refused at once.
+if python3 -c "from cryptography.hazmat.primitives.asymmetric import mlkem" 2>/dev/null; then
+    EVP=$((PORT + 32)); EVSEED=0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526
+    EVH="$WORK/evil-home"; mkdir -p "$EVH"
+    EVFP=$(python3 -c "
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+import hashlib, base64, struct
+pk = ed25519.Ed25519PrivateKey.from_private_bytes(bytes.fromhex('$EVSEED')).public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+b = struct.pack('>I', 11) + b'ssh-ed25519' + struct.pack('>I', 32) + pk
+print('SHA256:' + base64.b64encode(hashlib.sha256(b).digest()).decode().rstrip('='))")
+    evil2() { [ -n "${EV2:-}" ] && { kill $EV2 2>/dev/null; wait $EV2 2>/dev/null; }; python3 "$TESTS_DIR/evil_server.py" $EVP $EVSEED "$1" > evil2.log 2>&1 & EV2=$!; sleep 0.5; }
+    evil2 ok
+    env PYLON_HOME="$EVH" "$PYLON" pin -p $EVP 127.0.0.1 "$EVFP" > /dev/null
+    # A destination that takes every connection and holds it.
+    DEST=$((PORT + 33))
+    python3 -c "
+import socket, time
+l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); l.bind(('127.0.0.1', $DEST)); l.listen(512)
+held = []
+while True: held.append(l.accept()[0])" & HOLD=$!
+    evil2 rfwd-flood
+    check "-R: a flood of opens is capped at 64, the rest refused (resource shortage)" 1 "" \
+        env PYLON_HOME="$EVH" timeout 30 "$PYLON" -p $EVP -N -R $((PORT + 34)):127.0.0.1:$DEST "$USER_NAME@127.0.0.1"
+    check "-R: 64 confirmed, 36 refused with reason 4" 0 "rfwd-flood: 64 confirmed, 36 refused with reason 4" \
+        cat evil2.log
+    # A destination that never answers: its backlog is full and nothing accepts.
+    SLOW=$((PORT + 35))
+    python3 -c "
+import socket, time
+l = socket.socket(); l.bind(('127.0.0.1', $SLOW)); l.listen(0)
+c = socket.socket(); c.connect(('127.0.0.1', $SLOW))
+time.sleep(600)" & SLOWL=$!
+    sleep 0.3
+    evil2 rfwd-slow
+    check "-R: a silent destination holds the loop once, not once per open" 1 "" \
+        env PYLON_HOME="$EVH" timeout 80 "$PYLON" -p $EVP -N -R $((PORT + 36)):127.0.0.1:$SLOW "$USER_NAME@127.0.0.1"
+    check "-R: all 5 refused (connect failed) within one connect's time" 0 "" \
+        python3 -c "
+import re, sys
+m = re.search(r'rfwd-slow: 0 confirmed, 5 refused with reason 2, in (\d+) s', open('evil2.log').read())
+print(m.group(0) if m else open('evil2.log').read()); sys.exit(0 if m and int(m.group(1)) <= 40 else 1)"
+    evil2 silent-after-auth
+    check "keepalive: a server that answers nothing after the login" 255 "no answer from 127.0.0.1 for 3 s" \
+        env PYLON_HOME="$EVH" PYLON_TEST_KEEPALIVE_SECS=1 timeout 30 "$PYLON" -p $EVP -N -L $((PORT + 37)):127.0.0.1:9 "$USER_NAME@127.0.0.1"
+    kill $EV2 $HOLD $SLOWL 2>/dev/null; wait $EV2 $HOLD $SLOWL 2>/dev/null
+else
+    echo "skip -R limits: this Python's cryptography has no ML-KEM (evil_server.py needs it)"
+fi
+start_sshd "HostKey $WORK/host_ed25519"
 
 echo
 echo "$PASS passed, $FAIL failed"
